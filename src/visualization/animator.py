@@ -19,6 +19,8 @@ from track.graph import (
     NODE_BOTTOM_CURVE_END, NODE_BOTTOM_CURVE_START,
     NODE_TOP_CURVE_START, NODE_TOP_CURVE_END,
     NODE_RIGHT_CURVE_START, NODE_RIGHT_CURVE_END,
+    NODE_LEFT_BEND_MID, NODE_OUTER_TOP,
+    NODE_BOTTOM_MID_LEFT, NODE_BOTTOM_MID_RIGHT,
 )
 from track.layout import STATION_INFO, INBOUND_ONLY, OUTBOUND_ONLY, DUAL
 
@@ -314,7 +316,10 @@ class TrackAnimator:
             pygame.draw.rect(surf, color, (sx - 10, sy - 10, 20, 20))
             pygame.draw.rect(surf, (80, 80, 80), (sx - 10, sy - 10, 20, 20), 1)
             lbl = font.render(str(sid), True, COLOR_TEXT)
-            surf.blit(lbl, (sx + 12, sy - 6))
+            if 1 <= sid <= 12:
+                surf.blit(lbl, (sx - lbl.get_width() // 2, sy - 10 - lbl.get_height()))
+            else:
+                surf.blit(lbl, (sx + 12, sy - 6))
 
         return surf
 
@@ -396,12 +401,16 @@ class TrackAnimator:
             info = STATION_INFO[node]
             return cad_to_screen(info['x'], info['y'])
         special = {
-            NODE_BOTTOM_CURVE_END:   (2759055, 696059),   # P8：底部弯道末端→内侧上行起点
-            NODE_BOTTOM_CURVE_START: (2764064, 696059),   # P5：外侧下行底端
-            NODE_TOP_CURVE_START:    (2759057, 768492),   # P10：内侧上行顶端
-            NODE_TOP_CURVE_END:      (2761755, 770494),   # P1：顶部水平段左端
-            NODE_RIGHT_CURVE_START:  (2812064, 770494),   # P2：顶部水平段右端
-            NODE_RIGHT_CURVE_END:    (2812064, 766492),   # P3：右侧半圆末端
+            NODE_BOTTOM_CURVE_END:   (2759055, 696059),   # P8
+            NODE_BOTTOM_CURVE_START: (2764064, 696059),   # P5
+            NODE_TOP_CURVE_START:    (2759057, 768492),   # P10
+            NODE_TOP_CURVE_END:      (2761755, 770494),   # P1
+            NODE_RIGHT_CURVE_START:  (2812064, 770494),   # P2
+            NODE_RIGHT_CURVE_END:    (2812064, 766492),   # P3
+            NODE_LEFT_BEND_MID:      (2766064, 766491),   # P4
+            NODE_OUTER_TOP:          (2764066, 764492),   # P9
+            NODE_BOTTOM_MID_LEFT:    (2762064, 694059),   # P6
+            NODE_BOTTOM_MID_RIGHT:   (2761055, 694059),   # P7
         }
         if node in special:
             return cad_to_screen(*special[node])

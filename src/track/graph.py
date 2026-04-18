@@ -21,12 +21,16 @@ from .layout import (
 )
 
 # ── 特殊节点 ID ─────────────────────────────────────────────
-NODE_BOTTOM_CURVE_START = 'BC_S'  # 底部弯道起点（右侧进入）
-NODE_BOTTOM_CURVE_END   = 'BC_E'  # 底部弯道终点（进入上行直段）
-NODE_TOP_CURVE_START    = 'TC_S'  # 顶部左上弯道起点
-NODE_TOP_CURVE_END      = 'TC_E'  # 顶部左上弯道终点（进入水平段）
-NODE_RIGHT_CURVE_START  = 'RC_S'  # 右端大弯起点
-NODE_RIGHT_CURVE_END    = 'RC_E'  # 右端大弯终点（返回）
+NODE_BOTTOM_CURVE_START = 'BC_S'  # 底部弯道起点（右侧进入）= P5
+NODE_BOTTOM_CURVE_END   = 'BC_E'  # 底部弯道终点（进入上行直段）= P8
+NODE_TOP_CURVE_START    = 'TC_S'  # 顶部左上弯道起点 = P10
+NODE_TOP_CURVE_END      = 'TC_E'  # 顶部左上弯道终点（进入水平段）= P1
+NODE_RIGHT_CURVE_START  = 'RC_S'  # 右端大弯起点 = P2
+NODE_RIGHT_CURVE_END    = 'RC_E'  # 右端大弯终点（返回）= P3
+NODE_LEFT_BEND_MID      = 'LB_M'  # 返回段→外侧下行的左转弯中点 = P4
+NODE_OUTER_TOP          = 'OT'    # 外侧下行起点（P4弯后） = P9
+NODE_BOTTOM_MID_LEFT    = 'BML'   # 底部弯道中段左端 = P6
+NODE_BOTTOM_MID_RIGHT   = 'BMR'   # 底部弯道中段右端 = P7
 
 
 def _dist_mm_to_m(d_mm: float) -> float:
@@ -103,46 +107,68 @@ class TrackGraph:
 
         for nid in [NODE_BOTTOM_CURVE_START, NODE_BOTTOM_CURVE_END,
                     NODE_TOP_CURVE_START, NODE_TOP_CURVE_END,
-                    NODE_RIGHT_CURVE_START, NODE_RIGHT_CURVE_END]:
+                    NODE_RIGHT_CURVE_START, NODE_RIGHT_CURVE_END,
+                    NODE_LEFT_BEND_MID, NODE_OUTER_TOP,
+                    NODE_BOTTOM_MID_LEFT, NODE_BOTTOM_MID_RIGHT]:
             G.add_node(nid)
 
         for sid, info in STATION_INFO.items():
             G.add_node(sid, **info)
 
         # 构建各段，顺序对应真实轨道顺时针方向：
-        # BC_E → (内侧上行，无站台) → TC_S → TC_E
-        #      → (顶部水平，站台1-12) → RC_S → RC_E
-        #      → (外侧下行，站台13-33) → BC_S → BC_E
+        # BC_E(P8) → 站台19-33 → TC_S(P10) → TC_E(P1)
+        #          → 站台1-12 → RC_S(P2) → RC_E(P3)
+        #          → LB_M(P4) → OT(P9) → 站台13-18 → BC_S(P5)
+        #          → BML(P6) → BMR(P7) → BC_E(P8)
         seq = []
         seq.append(NODE_BOTTOM_CURVE_END)
-        # 内侧垂直上行：BC_E → TC_S（无站台，直连）
-        inner_up_dist = _dist_mm_to_m(VERTICAL_TOP_Y_MM - VERTICAL_BOTTOM_Y_MM)
-        self._add_edge(NODE_BOTTOM_CURVE_END, NODE_TOP_CURVE_START,
-                       inner_up_dist, SPEED_STRAIGHT)
+
+        # 内侧垂直上行：BC_E(P8) → 站台19-33 → TC_S(P10)
+        seq += self._build_inner_segment()
         seq.append(NODE_TOP_CURVE_START)
 
-        # 左上四分之一弯：TC_S → TC_E
+        # 左上四分之一弯：TC_S(P10) → TC_E(P1)
         self._add_edge(NODE_TOP_CURVE_START, NODE_TOP_CURVE_END,
                        ARC_QUARTER, SPEED_CURVE, is_curve=True)
         seq.append(NODE_TOP_CURVE_END)
 
-        # 顶部水平段：TC_E → 站台1-12 → RC_S（按 X 升序）
+        # 顶部水平段：TC_E(P1) → 站台1-12 → RC_S(P2)
         seq += self._build_horizontal_segment()
         seq.append(NODE_RIGHT_CURVE_START)
 
-        # 右端半圆弯：RC_S → RC_E
+        # 右端半圆弯：RC_S(P2) → RC_E(P3)
         self._add_edge(NODE_RIGHT_CURVE_START, NODE_RIGHT_CURVE_END,
                        ARC_HALF, SPEED_CURVE, is_curve=True)
         seq.append(NODE_RIGHT_CURVE_END)
 
-        # 外侧垂直下行：RC_E → 站台13-33 → BC_S（按 Y 降序）
+        # 返回水平段：RC_E(P3) → LB_M(P4)（46000mm）
+        return_dist = _dist_mm_to_m(abs(2812064 - 2766064))
+        self._add_edge(NODE_RIGHT_CURVE_END, NODE_LEFT_BEND_MID,
+                       return_dist, SPEED_STRAIGHT)
+        seq.append(NODE_LEFT_BEND_MID)
+
+        # 左转四分之一弯：LB_M(P4) → OT(P9)
+        self._add_edge(NODE_LEFT_BEND_MID, NODE_OUTER_TOP,
+                       ARC_QUARTER, SPEED_CURVE, is_curve=True)
+        seq.append(NODE_OUTER_TOP)
+
+        # 外侧垂直下行：OT(P9) → 站台13-18 → BC_S(P5)
         seq += self._build_vertical_segment()
         seq.append(NODE_BOTTOM_CURVE_START)
 
-        # 底部复合弯：BC_S → BC_E（两个四分之一弧 + 1009mm 直线）
-        bottom_dist = 2 * ARC_QUARTER + _dist_mm_to_m(1009)
-        self._add_edge(NODE_BOTTOM_CURVE_START, NODE_BOTTOM_CURVE_END,
-                       bottom_dist, SPEED_CURVE, is_curve=True)
+        # 底部右四分之一弧：BC_S(P5) → BML(P6)
+        self._add_edge(NODE_BOTTOM_CURVE_START, NODE_BOTTOM_MID_LEFT,
+                       ARC_QUARTER, SPEED_CURVE, is_curve=True)
+        seq.append(NODE_BOTTOM_MID_LEFT)
+
+        # 底部水平直线：BML(P6) → BMR(P7)（1009mm）
+        self._add_edge(NODE_BOTTOM_MID_LEFT, NODE_BOTTOM_MID_RIGHT,
+                       _dist_mm_to_m(1009), SPEED_CURVE)
+        seq.append(NODE_BOTTOM_MID_RIGHT)
+
+        # 底部左四分之一弧：BMR(P7) → BC_E(P8)
+        self._add_edge(NODE_BOTTOM_MID_RIGHT, NODE_BOTTOM_CURVE_END,
+                       ARC_QUARTER, SPEED_CURVE, is_curve=True)
         seq.append(NODE_BOTTOM_CURVE_END)   # 闭环
 
         self.station_sequence = seq
@@ -199,41 +225,55 @@ class TrackGraph:
 
         return seq_ids
 
-    def _build_vertical_segment(self) -> list:
-        """外侧垂直下行：站台13-33（作业区2/3 + 立体库区），按 Y 降序"""
-        v_stations = sorted(
+    def _build_inner_segment(self) -> list:
+        """内侧垂直上行：站台19-33（立体库区），按编号升序（Y从小到大）"""
+        wh_stations = sorted(
             [(sid, info) for sid, info in STATION_INFO.items()
-             if info['area'] in ('A2', 'A3', 'WH')],
-            key=lambda x: -x[1]['y']   # Y 降序（从上到下）
+             if info['area'] == 'WH'],
+            key=lambda x: x[0]
         )
 
-        from itertools import groupby
-        y_groups = []
-        for y_val, grp in groupby(v_stations, key=lambda x: round(x[1]['y'], -1)):
-            y_groups.append((y_val, list(grp)))
-
-        # 外侧下行从 RC_E 出发，RC_E 对应 Y=766492（P3），向 Y 减小方向行驶
-        prev_nodes = [NODE_RIGHT_CURVE_END]
-        prev_y = 766492   # RC_E Y坐标（P3）
+        # BC_E(P8, X=2759055, Y=696059) 为起点
+        prev_node = NODE_BOTTOM_CURVE_END
+        prev_x, prev_y = 2759055, 696059
         seq_ids = []
 
-        for y_val, group in y_groups:
-            gap_m = _dist_mm_to_m(abs(prev_y - y_val))   # Y 降序，取绝对值
-            curr_ids = [sid for sid, _ in group]
-            seq_ids.extend(curr_ids)
-            for pn in prev_nodes:
-                for cn in curr_ids:
-                    self._add_edge(pn, cn, gap_m, SPEED_STRAIGHT)
-            if len(curr_ids) == 2:
-                x_dist = _dist_mm_to_m(abs(group[0][1]['x'] - group[1][1]['x']))
-                self._add_edge(curr_ids[0], curr_ids[1], x_dist, SPEED_STRAIGHT)
-                self._add_edge(curr_ids[1], curr_ids[0], x_dist, SPEED_STRAIGHT)
-            prev_nodes = curr_ids
-            prev_y = y_val
+        for sid, info in wh_stations:
+            dist = _dist_mm_to_m(math.hypot(info['x'] - prev_x, info['y'] - prev_y))
+            self._add_edge(prev_node, sid, dist, SPEED_STRAIGHT)
+            seq_ids.append(sid)
+            prev_node = sid
+            prev_x, prev_y = info['x'], info['y']
 
-        gap_to_bottom = _dist_mm_to_m(abs(prev_y - VERTICAL_BOTTOM_Y_MM))
-        for pn in prev_nodes:
-            self._add_edge(pn, NODE_BOTTOM_CURVE_START, gap_to_bottom, SPEED_STRAIGHT)
+        # 末站 → TC_S(P10, X=2759057, Y=768492)
+        dist_to_top = _dist_mm_to_m(math.hypot(2759057 - prev_x, 768492 - prev_y))
+        self._add_edge(prev_node, NODE_TOP_CURVE_START, dist_to_top, SPEED_STRAIGHT)
+
+        return seq_ids
+
+    def _build_vertical_segment(self) -> list:
+        """外侧垂直下行：站台13-18（作业区2/3），按编号升序（Y从大到小）"""
+        v_stations = sorted(
+            [(sid, info) for sid, info in STATION_INFO.items()
+             if info['area'] in ('A2', 'A3')],
+            key=lambda x: x[0]
+        )
+
+        # OT(P9, X=2764066, Y=764492) 为起点
+        prev_node = NODE_OUTER_TOP
+        prev_x, prev_y = 2764066, 764492
+        seq_ids = []
+
+        for sid, info in v_stations:
+            dist = _dist_mm_to_m(math.hypot(info['x'] - prev_x, info['y'] - prev_y))
+            self._add_edge(prev_node, sid, dist, SPEED_STRAIGHT)
+            seq_ids.append(sid)
+            prev_node = sid
+            prev_x, prev_y = info['x'], info['y']
+
+        # 末站 → BC_S(P5, X=2764064, Y=696059)
+        dist_to_bottom = _dist_mm_to_m(math.hypot(2764064 - prev_x, 696059 - prev_y))
+        self._add_edge(prev_node, NODE_BOTTOM_CURVE_START, dist_to_bottom, SPEED_STRAIGHT)
 
         return seq_ids
 
