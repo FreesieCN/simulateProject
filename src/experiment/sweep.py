@@ -31,7 +31,7 @@ _setup_font()
 
 def run_sweep(
     vehicle_range: list[int] | None = None,
-    num_tasks: int = 300,
+    num_tasks: int = 100,
     sim_duration: float = 3600.0,
     seeds: list[int] | None = None,
     output_dir: str = '.',
@@ -112,13 +112,52 @@ def run_sweep(
     df.to_excel(excel_path, index=False)
     print(f"\n结果已保存：{excel_path}")
 
+    # 导出任务清单（用第一个种子生成代表性任务列表）
+    _export_task_list(num_tasks, seeds[0], output_dir)
+
     # 绘图
     _plot_results(df, output_dir)
 
     return df
 
 
-def _plot_results(df: pd.DataFrame, output_dir: str):
+def _export_task_list(num_tasks: int, seed: int, output_dir: str):
+    """生成并导出任务清单到 Excel"""
+    import sys, os
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
+    from simulation.task_generator import TaskGenerator
+    from simulation.engine import run_simulation
+    from track.layout import STATION_INFO
+
+    gen = TaskGenerator(total_tasks=num_tasks, seed=seed)
+    tasks = gen.generate()
+    interval = 3600.0 / len(tasks)
+    for i, t in enumerate(tasks):
+        t.created_at = i * interval
+
+    rows = []
+    for t in tasks:
+        src_area = STATION_INFO[t.src_station]['area']
+        dst_area = STATION_INFO[t.dst_station]['area']
+        rows.append({
+            '任务编号':   t.task_id,
+            '任务类型':   '入库' if t.task_type.name == 'INBOUND' else '出库',
+            '所属区域':   t.area,
+            '取货站台':   t.src_station,
+            '取货区域':   src_area,
+            '卸货站台':   t.dst_station,
+            '卸货区域':   dst_area,
+            '计划创建时间(s)': round(t.created_at, 2),
+        })
+
+    df = pd.DataFrame(rows)
+    path = os.path.join(output_dir, 'task_list.xlsx')
+    df.to_excel(path, index=False)
+    print(f"任务清单已保存：{path}")
+    return path
+
+
+
     """绘制四张对比图"""
     fig, axes = plt.subplots(2, 2, figsize=(12, 9))
     fig.suptitle('RGV 系统仿真 — 不同车辆数性能对比', fontsize=14, fontweight='bold')

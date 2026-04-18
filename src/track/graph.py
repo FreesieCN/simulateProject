@@ -32,6 +32,17 @@ NODE_OUTER_TOP          = 'OT'    # 外侧下行起点（P4弯后） = P9
 NODE_BOTTOM_MID_LEFT    = 'BML'   # 底部弯道中段左端 = P6
 NODE_BOTTOM_MID_RIGHT   = 'BMR'   # 底部弯道中段右端 = P7
 
+# ── 返回段停车节点 ────────────────────────────────────────────
+# RC_E(X=2812064) → PK_0..PK_7 → LB_M(X=2766064), Y=766492
+# 等间距：46000mm / 9 ≈ 5111mm
+_PK_Y = 766492
+_PK_SPACING = 46000 / 9  # ≈5111mm
+PARKING_NODES = [f'PK_{i}' for i in range(8)]
+PARKING_NODE_COORDS = {
+    f'PK_{i}': (int(2812064 - (i + 1) * _PK_SPACING), _PK_Y)
+    for i in range(8)
+}
+
 
 def _dist_mm_to_m(d_mm: float) -> float:
     return abs(d_mm) / 1000.0
@@ -112,6 +123,9 @@ class TrackGraph:
                     NODE_BOTTOM_MID_LEFT, NODE_BOTTOM_MID_RIGHT]:
             G.add_node(nid)
 
+        for pk in PARKING_NODES:
+            G.add_node(pk)
+
         for sid, info in STATION_INFO.items():
             G.add_node(sid, **info)
 
@@ -141,10 +155,13 @@ class TrackGraph:
                        ARC_HALF, SPEED_CURVE, is_curve=True)
         seq.append(NODE_RIGHT_CURVE_END)
 
-        # 返回水平段：RC_E(P3) → LB_M(P4)（46000mm）
-        return_dist = _dist_mm_to_m(abs(2812064 - 2766064))
-        self._add_edge(NODE_RIGHT_CURVE_END, NODE_LEFT_BEND_MID,
-                       return_dist, SPEED_STRAIGHT)
+        # 返回水平段：RC_E(P3) → PK_0..PK_7 → LB_M(P4)（总距46000mm，等分9段）
+        pk_chain = [NODE_RIGHT_CURVE_END] + PARKING_NODES + [NODE_LEFT_BEND_MID]
+        for i in range(len(pk_chain) - 1):
+            u, v = pk_chain[i], pk_chain[i + 1]
+            seg_dist = _dist_mm_to_m(_PK_SPACING)
+            self._add_edge(u, v, seg_dist, SPEED_STRAIGHT)
+        seq.extend(PARKING_NODES)
         seq.append(NODE_LEFT_BEND_MID)
 
         # 左转四分之一弯：LB_M(P4) → OT(P9)

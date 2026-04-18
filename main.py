@@ -28,7 +28,7 @@ _fix_qt_plugin_path()
 def cmd_quick():
     from simulation.engine import run_simulation
     print("── 快速仿真（8辆车，300任务，1小时）──")
-    m = run_simulation(num_vehicles=8, num_tasks=300, sim_duration=3600, seed=42)
+    m = run_simulation(num_vehicles=8, num_tasks=100, sim_duration=3600, seed=42)
     print(f"  完成任务数 : {m.completed_tasks}")
     print(f"  吞吐量     : {m.throughput_per_hour(3600):.1f} 件/h")
     print(f"  平均等待   : {m.avg_wait():.1f} s")
@@ -41,7 +41,7 @@ def cmd_sweep():
     from experiment.sweep import run_sweep
     results = run_sweep(
         vehicle_range=[2, 4, 6, 8, 10, 12, 14],
-        num_tasks=300,
+        num_tasks=100,
         sim_duration=3600.0,
         seeds=[42, 123, 137, 161, 213],
         output_dir=os.path.join(os.path.dirname(__file__), 'tmp'),
@@ -58,7 +58,7 @@ def cmd_animate():
     from visualization.animator import launch_animation
     print("启动动画（8辆车，20倍速）...")
     print("  ↑↓ 键调节速度，ESC 退出")
-    launch_animation(num_vehicles=8, num_tasks=300, sim_duration=3600,
+    launch_animation(num_vehicles=8, num_tasks=100, sim_duration=3600,
                      seed=42, speed_factor=20.0)
 
 

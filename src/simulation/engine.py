@@ -5,20 +5,24 @@
   1. 每台小车是一个独立的 SimPy Process
   2. 调度器持有任务队列，空闲小车主动请求任务
   3. 小车在两节点间的行驶用 env.timeout(travel_time) 模拟
-  4. 站台占用用 SimPy.Resource 控制并发（容量=1）
-  5. 指标实时收集：每完成一个任务记录时间戳
+  4. 每个节点（站台 + 路径节点 + 停车位）均有容量=1的 Resource
+  5. 令牌传递：先获取下一节点令牌，再释放当前节点令牌（彻底消除死锁）
+  6. 指标实时收集：每完成一个任务记录时间戳
 """
 import simpy
 import math
 from dataclasses import dataclass, field
 from collections import deque
 
-from track.graph import TrackGraph, build_track
+from track.graph import (
+    TrackGraph, build_track,
+    PARKING_NODES, PARKING_NODE_COORDS,
+    NODE_RIGHT_CURVE_END,
+)
 from track.layout import (
     STATION_INFO, PICK_TIME_A1, PICK_TIME_A2A3,
     SPEED_PALLET, TRACK_SWITCH_TIME,
 )
-from track.graph import NODE_RIGHT_CURVE_END
 from .task import Task, TaskType
 from .task_generator import TaskGenerator
 
@@ -55,18 +59,22 @@ class SimMetrics:
 class Vehicle:
     def __init__(self, vid: int, env: simpy.Environment,
                  track: TrackGraph, scheduler, metrics: SimMetrics,
-                 state_log: list):
-        self.vid       = vid
-        self.env       = env
-        self.track     = track
-        self.scheduler = scheduler
-        self.metrics   = metrics
-        self.state_log = state_log
+                 state_log: list, num_tasks: int):
+        self.vid        = vid
+        self.env        = env
+        self.track      = track
+        self.scheduler  = scheduler
+        self.metrics    = metrics
+        self.state_log  = state_log
+        self.num_tasks  = num_tasks
 
-        self.current_node = NODE_RIGHT_CURVE_END  # 初始位置 P3
+        # 每辆车从其对应停车位出发（vid 0→PK_0, ... 7→PK_7）
+        self.current_node = PARKING_NODES[vid % len(PARKING_NODES)]
         self.loaded   = False
         self.busy     = False
-        self._cur_req = None   # 当前持有的站台 Resource.request()
+
+        # 当前持有的节点令牌 (node_id, Request) — 始终持有当前位置
+        self._cur_token = None
 
         metrics.vehicle_busy_time[vid] = 0.0
         metrics.vehicle_idle_time[vid] = 0.0
@@ -75,46 +83,58 @@ class Vehicle:
 
     def _run(self):
         env = self.env
+        # 先获取初始停车位令牌
+        init_node = self.current_node
+        init_req = self.scheduler.node_res[init_node].request()
+        yield init_req
+        self._cur_token = (init_node, init_req)
+        self._log(init_node, 'idle')
+
+        parked = False
+
         while True:
-            # 尝试获取任务（非阻塞）
+            # 检查是否所有任务已完成 → 驶入停车位
+            if not parked and self.metrics.completed_tasks >= self.num_tasks:
+                target_park = PARKING_NODES[self.vid % len(PARKING_NODES)]
+                if self.current_node != target_park:
+                    yield env.process(self._drive_to(target_park))
+                parked = True
+                self._log(self.current_node, 'parked')
+
+            if parked:
+                # 永久停在停车位，持有令牌直到仿真结束
+                yield env.timeout(86400.0)
+                return
+
             task = self.scheduler.try_assign_task(self.vid)
 
             if task is not None:
-                # ── 执行任务 ──────────────────────────────
-                # 释放空载循环持有的站台锁（若有）
-                self._release_cur()
                 self.busy = True
                 task.started_at = env.now
                 task.vehicle_id = self.vid
                 t0 = env.now
 
-                # 步骤1：空车前往取货站（到达时持有站台锁）
-                yield env.process(self._drive_to(task.src_station, loaded=False))
+                # 步骤1：空车前往取货站台
+                yield env.process(self._drive_to(task.src_station))
 
-                # 步骤2：在取货站装载（已持有锁）
+                # 步骤2：装载（持有站台令牌期间）
                 yield env.timeout(self._pallet_transfer_time())
                 self.loaded = True
-                # 释放取货站锁，准备离开
-                self._release_cur()
 
-                # 步骤3：有载行驶至卸货站
-                yield env.process(self._drive_to(task.dst_station, loaded=True))
+                # 步骤3：有载行驶至卸货站台
+                yield env.process(self._drive_to(task.dst_station))
 
-                # 步骤4：在卸货站卸载（已持有锁）
+                # 步骤4：卸载
                 yield env.timeout(self._pallet_transfer_time())
                 self.loaded = False
 
-                # 若是拣选站，转交站台锁给独立持占进程
+                # 步骤5：拣选站额外占用时间（在卸货后继续持有令牌）
                 pick_time = self._pick_time(task)
-                if pick_time > 0 and self._cur_req is not None:
-                    req = self._cur_req
-                    self._cur_req = None
-                    self.env.process(
-                        self._hold_req(task.dst_station, req, pick_time))
-                else:
-                    self._release_cur()
+                if pick_time > 0:
+                    yield env.timeout(pick_time)
 
-                # 记录完成
+                # 卸货站令牌在离开时（下一次 _drive_to 或空载循环）自动传递
+                # 记录任务完成
                 task.finished_at = env.now
                 self.metrics.vehicle_busy_time[self.vid] += env.now - t0
                 self.metrics.completed_tasks += 1
@@ -129,103 +149,76 @@ class Vehicle:
                 self.busy = False
 
             else:
-                # ── 空载循环：仅移动一站，到达后立即重新检查任务 ──
-                next_st = self._next_station()
-                if next_st is None:
+                # 空载循环：移动到下一个节点
+                next_nd = self._next_node()
+                if next_nd is None:
                     yield env.timeout(1.0)
                     continue
                 idle_t0 = env.now
-                yield env.process(self._drive_to(next_st, loaded=False, lock_dst=False))
+                yield env.process(self._drive_to(next_nd))
                 self.metrics.vehicle_idle_time[self.vid] += env.now - idle_t0
 
-    def _next_station(self):
-        """返回轨道序列中当前节点之后第一个整数站台"""
+    def _next_node(self):
+        """返回序列中当前节点之后的下一个节点"""
         seq = self.track.station_sequence
         cur = self.current_node
-        # 找当前节点在序列中的位置（BC_E 出现两次，取第一次）
         try:
             idx = seq.index(cur)
         except ValueError:
             idx = 0
         for offset in range(1, len(seq)):
             node = seq[(idx + offset) % len(seq)]
-            if isinstance(node, int):
+            if node != cur:
                 return node
         return None
 
-    def _hold_req(self, station_id: int, req, duration: float):
-        """独立进程：继续持有已获得的站台锁 duration 秒后释放"""
-        yield self.env.timeout(duration)
-        self.scheduler.station_res[station_id].release(req)
-
-    def _release_cur(self):
-        """释放当前持有的站台锁"""
-        if self._cur_req is not None:
-            sid, req = self._cur_req
-            self.scheduler.station_res[sid].release(req)
-            self._cur_req = None
-
-    def _drive_to(self, dst_node, loaded: bool, lock_dst: bool = True):
+    def _drive_to(self, dst_node):
         """
-        沿最短路径行驶至 dst_node。
-        - 途经的中间站台：等待其空闲（不超车），但不持锁，到达后立即放行。
-        - 目标站台（lock_dst=True）：预获取锁，到达后持有直到任务处理完。
-        - 空载循环（lock_dst=False）：不持锁，只保证不与驻留车辆重叠。
+        令牌传递行驶：对路径上每一步，先获取下一节点令牌，
+        再释放当前节点令牌，确保任意时刻每节点至多一辆车。
         """
         env   = self.env
         track = self.track
 
         if self.current_node == dst_node:
-            if lock_dst and isinstance(dst_node, int) and dst_node in self.scheduler.station_res:
-                if self._cur_req is None or self._cur_req[0] != dst_node:
-                    res = self.scheduler.station_res[dst_node]
-                    req = res.request()
-                    yield req
-                    self._cur_req = (dst_node, req)
+            yield env.timeout(0)
             return
 
         path, _ = track.shortest_path(self.current_node, dst_node)
-        if not path:
+        if not path or len(path) < 2:
             self.metrics.congestion_events += 1
-            yield env.timeout(60.0)
+            yield env.timeout(5.0)
             return
 
         for i in range(len(path) - 1):
             u, v = path[i], path[i + 1]
             edge = track.G[u][v]
-            tt = (edge['travel_time_loaded'] if loaded
+            tt = (edge['travel_time_loaded'] if self.loaded
                   else edge['travel_time_empty'])
 
-            is_station_v = isinstance(v, int) and v in self.scheduler.station_res
-            is_dst = (v == dst_node)
-
-            if is_station_v:
-                res = self.scheduler.station_res[v]
-                if is_dst and lock_dst:
-                    # 目标站台：预获取锁并持有
-                    req = res.request()
-                    if not req.triggered:
-                        self.metrics.congestion_events += 1
-                    yield req
-                    yield env.timeout(tt)
-                    self.current_node = v
-                    self._log(v, 'driving_loaded' if loaded else 'driving_empty')
-                    self._release_cur()
-                    self._cur_req = (v, req)
-                else:
-                    # 途经站台或空载目标：等待空闲后通过，不持锁
-                    req = res.request()
-                    if not req.triggered:
-                        self.metrics.congestion_events += 1
-                    yield req
-                    res.release(req)   # 立即释放，仅用于等待前车离开
-                    yield env.timeout(tt)
-                    self.current_node = v
-                    self._log(v, 'driving_loaded' if loaded else 'driving_empty')
+            # 获取下一节点令牌（如无可用则等待）
+            next_res = self.scheduler.node_res.get(v)
+            if next_res is not None:
+                req = next_res.request()
+                if not req.triggered:
+                    self.metrics.congestion_events += 1
+                yield req
+                next_token = (v, req)
             else:
-                yield env.timeout(tt)
-                self.current_node = v
-                self._log(v, 'driving_loaded' if loaded else 'driving_empty')
+                next_token = None
+
+            # 行驶到下一节点
+            yield env.timeout(tt)
+            self.current_node = v
+            self._log(v, 'driving_loaded' if self.loaded else 'driving_empty')
+
+            # 释放上一节点令牌
+            if self._cur_token is not None:
+                old_node, old_req = self._cur_token
+                old_res = self.scheduler.node_res.get(old_node)
+                if old_res is not None:
+                    old_res.release(old_req)
+            self._cur_token = next_token
 
     def _pallet_transfer_time(self) -> float:
         return 1.5
@@ -248,10 +241,18 @@ class Scheduler:
         self.track = track
         self.tasks: deque[Task] = deque()
 
-        self.station_res = {
-            sid: simpy.Resource(env, capacity=1)
-            for sid in STATION_INFO
-        }
+        # 所有节点（站台 + 路径节点 + 停车节点）均有容量=1的令牌资源
+        self.node_res: dict = {}
+        for sid in STATION_INFO:
+            self.node_res[sid] = simpy.Resource(env, capacity=1)
+        for nid in [
+            'BC_S', 'BC_E', 'TC_S', 'TC_E',
+            'RC_S', 'RC_E', 'LB_M', 'OT', 'BML', 'BMR',
+        ]:
+            self.node_res[nid] = simpy.Resource(env, capacity=1)
+        for pk in PARKING_NODES:
+            self.node_res[pk] = simpy.Resource(env, capacity=1)
+
         self._vehicles: dict[int, 'Vehicle'] = {}
 
     def register_vehicle(self, vehicle: 'Vehicle'):
@@ -279,7 +280,7 @@ class Scheduler:
 # ── 仿真主函数 ───────────────────────────────────────────────
 def run_simulation(
     num_vehicles: int = 8,
-    num_tasks: int = 200,
+    num_tasks: int = 100,
     sim_duration: float = 3600.0,
     seed: int = 42,
     state_log: list | None = None,
@@ -316,8 +317,8 @@ def run_simulation(
 
     scheduler = Scheduler(env, track)
 
-    # 创建小车
-    vehicles = [Vehicle(i, env, track, scheduler, metrics, state_log)
+    # 创建小车（从各自停车位出发）
+    vehicles = [Vehicle(i, env, track, scheduler, metrics, state_log, num_tasks)
                 for i in range(num_vehicles)]
     for v in vehicles:
         scheduler.register_vehicle(v)

@@ -56,7 +56,7 @@ class SweepWorker(QThread):
             from experiment.sweep import run_sweep
             run_sweep(
                 vehicle_range=[2, 4, 6, 8, 10, 12, 14],
-                num_tasks=300,
+                num_tasks=100,
                 sim_duration=3600.0,
                 seeds=[42, 123, 137, 161, 213],
                 output_dir=self.output_dir,

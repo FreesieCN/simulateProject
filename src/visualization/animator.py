@@ -21,6 +21,7 @@ from track.graph import (
     NODE_RIGHT_CURVE_START, NODE_RIGHT_CURVE_END,
     NODE_LEFT_BEND_MID, NODE_OUTER_TOP,
     NODE_BOTTOM_MID_LEFT, NODE_BOTTOM_MID_RIGHT,
+    PARKING_NODES, PARKING_NODE_COORDS,
 )
 from track.layout import STATION_INFO, INBOUND_ONLY, OUTBOUND_ONLY, DUAL
 
@@ -83,7 +84,7 @@ class TrackAnimator:
         仿真时间倍速（1=实时，10=10倍速）
     """
 
-    def __init__(self, num_vehicles: int, num_tasks: int = 300,
+    def __init__(self, num_vehicles: int, num_tasks: int = 100,
                  sim_duration: float = 3600.0, seed: int = 42,
                  speed_factor: float = 20.0):
         self.num_vehicles  = num_vehicles
@@ -102,9 +103,12 @@ class TrackAnimator:
 
         # 车辆当前屏幕位置 {vid: (sx, sy)}
         self._vehicle_screen: dict = {}
+        # 车辆满载状态 {vid: bool}
+        self._vehicle_loaded: dict = {}
         # 站台占用状态 {sid: bool}
         self._station_occupied: dict = {sid: False for sid in STATION_INFO}
         self._stop_flag = False
+        self._log_scroll = 0   # 日志区滚动行偏移（0=显示最新）
 
     def stop(self):
         """外部调用：请求停止动画"""
@@ -118,7 +122,7 @@ class TrackAnimator:
         pygame.display.set_caption('RGV 环形轨道仿真')
         screen = pygame.display.set_mode((WINDOW_W, WINDOW_H))
         clock  = pygame.time.Clock()
-        font_s = pygame.font.SysFont('microsoftyahei', 13)
+        font_s = pygame.font.SysFont('simhei', 9)
         font_m = pygame.font.SysFont('microsoftyahei', 16)
         font_l = pygame.font.SysFont('microsoftyahei', 20, bold=True)
 
@@ -140,6 +144,10 @@ class TrackAnimator:
                         self.speed_factor = min(self.speed_factor * 2, 200)
                     elif event.key == pygame.K_DOWN:
                         self.speed_factor = max(self.speed_factor / 2, 1)
+                elif event.type == pygame.MOUSEWHEEL:
+                    mx, _ = pygame.mouse.get_pos()
+                    if mx >= WINDOW_W - 260:   # 鼠标在右侧面板内
+                        self._log_scroll = max(0, self._log_scroll - event.y)
 
             if self._stop_flag:
                 running = False
@@ -158,6 +166,8 @@ class TrackAnimator:
                 pos = self._node_to_screen(node)
                 if pos:
                     self._vehicle_screen[vid] = pos
+                # 更新满载状态
+                self._vehicle_loaded[vid] = (state == 'driving_loaded')
                 log_idx += 1
 
             # 绘制
@@ -306,6 +316,14 @@ class TrackAnimator:
         _draw_arrow(surf, P9, P5, tc)          # 外侧↓下行
         _draw_arrow(surf, P8, P10, tc)         # 内侧↑上行
 
+        # ── 绘制停车位标记（返回段上的小菱形）────────────────────
+        for pk in PARKING_NODES:
+            px, py = cad_to_screen(*PARKING_NODE_COORDS[pk])
+            size = 5
+            pts = [(px, py - size), (px + size, py),
+                   (px, py + size), (px - size, py)]
+            pygame.draw.polygon(surf, (160, 160, 100), pts)
+
         # ── 绘制站台（20×20px，大于小车圆点）────────────────────
         for sid, info in STATION_INFO.items():
             sx, sy = cad_to_screen(info['x'], info['y'])
@@ -326,10 +344,15 @@ class TrackAnimator:
     def _draw_vehicles(self, screen, font):
         for vid, (sx, sy) in self._vehicle_screen.items():
             color = COLOR_VEHICLE[vid % len(COLOR_VEHICLE)]
-            pygame.draw.circle(screen, color, (sx, sy), 9)
-            pygame.draw.circle(screen, (255, 255, 255), (sx, sy), 9, 2)
-            lbl = font.render(str(vid), True, (255, 255, 255))
-            screen.blit(lbl, (sx - 4, sy - 6))
+            if getattr(self, '_vehicle_loaded', {}).get(vid, False):
+                # 满载：实心原色
+                pygame.draw.circle(screen, color, (sx, sy), 9)
+            else:
+                # 空载：白色填充 + 原色描边
+                pygame.draw.circle(screen, (255, 255, 255), (sx, sy), 9)
+                pygame.draw.circle(screen, color, (sx, sy), 9, 2)
+            lbl = font.render(str(vid), True, color if not getattr(self, '_vehicle_loaded', {}).get(vid, False) else (255, 255, 255))
+            screen.blit(lbl, (sx - lbl.get_width() // 2, sy - lbl.get_height() // 2))
 
     def _draw_kpi_panel(self, screen, font_m, font_l, sim_time: float):
         panel_x = WINDOW_W - 260
@@ -374,22 +397,49 @@ class TrackAnimator:
             screen.blit(lbl, (panel_x + 30, 10 + y - 1))
             y += 22
 
-        # 任务完成日志（最新8条）
+        # 任务完成日志（全量，可滚动）
         y += 10
-        divider_y = 10 + y
         pygame.draw.line(screen, (180, 180, 180),
-                         (panel_x + 5, divider_y), (panel_x + 240, divider_y), 1)
+                         (panel_x + 5, 10 + y), (panel_x + 240, 10 + y), 1)
         y += 8
-        log_title = font_m.render('完成记录:', True, (60, 60, 60))
+        log_title = font_m.render(f'完成记录 ({len(task_log)} 条):', True, (60, 60, 60))
         screen.blit(log_title, (panel_x + 10, 10 + y))
         y += log_title.get_height() + 4
 
-        font_log = pygame.font.SysFont('microsoftyahei', 11)
-        recent = task_log[-8:] if len(task_log) >= 8 else task_log
-        for entry in recent:
+        # 日志区可用高度
+        log_area_top = 10 + y
+        log_area_h   = WINDOW_H - 20 - log_area_top - 4
+        if log_area_h < 20:
+            return
+
+        font_log  = pygame.font.SysFont('microsoftyahei', 11)
+        line_h    = font_log.get_height() + 2
+        max_lines = max(1, log_area_h // line_h)
+
+        # 计算滚动范围
+        total = len(task_log)
+        max_scroll = max(0, total - max_lines)
+        self._log_scroll = min(self._log_scroll, max_scroll)
+        start = total - max_lines - self._log_scroll
+        start = max(0, start)
+        visible = task_log[start: start + max_lines]
+
+        # 裁剪绘制区域
+        clip_rect = pygame.Rect(panel_x + 4, log_area_top, 240, log_area_h)
+        screen.set_clip(clip_rect)
+        for i, entry in enumerate(visible):
             s = font_log.render(entry, True, (50, 100, 50))
-            screen.blit(s, (panel_x + 8, 10 + y))
-            y += s.get_height() + 3
+            screen.blit(s, (panel_x + 6, log_area_top + i * line_h))
+        screen.set_clip(None)
+
+        # 滚动条
+        if total > max_lines:
+            sb_x     = panel_x + 240
+            sb_h     = log_area_h
+            thumb_h  = max(12, sb_h * max_lines // total)
+            thumb_y  = log_area_top + (sb_h - thumb_h) * (max_scroll - self._log_scroll) // max(1, max_scroll)
+            pygame.draw.rect(screen, (210, 210, 210), (sb_x, log_area_top, 5, sb_h))
+            pygame.draw.rect(screen, (140, 140, 200), (sb_x, thumb_y, 5, thumb_h))
 
     def _draw_controls(self, screen, font):
         hint = font.render('ESC 退出 | ↑↓ 调节速度', True, (120, 120, 120))
@@ -400,6 +450,8 @@ class TrackAnimator:
         if isinstance(node, int) and node in STATION_INFO:
             info = STATION_INFO[node]
             return cad_to_screen(info['x'], info['y'])
+        if node in PARKING_NODE_COORDS:
+            return cad_to_screen(*PARKING_NODE_COORDS[node])
         special = {
             NODE_BOTTOM_CURVE_END:   (2759055, 696059),   # P8
             NODE_BOTTOM_CURVE_START: (2764064, 696059),   # P5
