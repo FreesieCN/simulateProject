@@ -1,18 +1,11 @@
 """
 RGV 仿真系统 — PyQt5 图形化主界面
-
-三个功能按钮：
-  1. 开始/结束动画  → 在独立线程启动/停止 Pygame 动画窗口
-  2. 生成调度方案   → 运行参数扫描（35次仿真），保存 Excel + 图表
-  3. 生成图片       → 仅生成 sweep_chart.png（需先运行调度方案）
-
-任务日志区：实时显示已完成任务记录（通过轮询 animator 的 metrics）
 """
 import sys
 import os
+import json
 import threading
 
-# 修复 PyQt5 在部分 Windows 环境下找不到平台插件的问题
 def _fix_qt_plugin_path():
     try:
         import PyQt5
@@ -25,7 +18,6 @@ def _fix_qt_plugin_path():
 
 _fix_qt_plugin_path()
 
-# 确保 site-packages 在 sys.path 中（子线程 import 时可能丢失）
 import site as _site
 for _sp in _site.getsitepackages():
     if _sp not in sys.path:
@@ -35,33 +27,145 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
 from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-    QPushButton, QLabel, QTextEdit, QMessageBox, QProgressBar,
-    QGroupBox,
+    QPushButton, QLabel, QTextEdit, QMessageBox, QGroupBox,
+    QDialog, QFormLayout, QDialogButtonBox, QSpinBox,
 )
 from PyQt5.QtCore import Qt, QThread, pyqtSignal, QTimer
 from PyQt5.QtGui import QFont, QTextCursor
 
 
+# ── 配置管理 ─────────────────────────────────────────────────
+class AppConfig:
+    DEFAULTS = {'num_vehicles': 8, 'num_tasks': 100}
+
+    def __init__(self, config_path: str):
+        self._path = config_path
+        self._data = dict(self.DEFAULTS)
+        self._load()
+
+    def _load(self):
+        try:
+            if os.path.exists(self._path):
+                with open(self._path, 'r', encoding='utf-8') as f:
+                    saved = json.load(f)
+                for k, v in saved.items():
+                    if k in self._data:
+                        self._data[k] = int(v)
+        except Exception:
+            pass
+
+    def save(self):
+        os.makedirs(os.path.dirname(self._path), exist_ok=True)
+        with open(self._path, 'w', encoding='utf-8') as f:
+            json.dump(self._data, f, ensure_ascii=False, indent=2)
+
+    @property
+    def num_vehicles(self) -> int:
+        return self._data['num_vehicles']
+
+    @num_vehicles.setter
+    def num_vehicles(self, v: int):
+        self._data['num_vehicles'] = max(1, min(20, int(v)))
+
+    @property
+    def num_tasks(self) -> int:
+        return self._data['num_tasks']
+
+    @num_tasks.setter
+    def num_tasks(self, v: int):
+        self._data['num_tasks'] = max(1, min(500, int(v)))
+
+
+# ── 设置对话框 ───────────────────────────────────────────────
+class SettingsDialog(QDialog):
+    def __init__(self, config: AppConfig, parent=None):
+        super().__init__(parent)
+        self.config = config
+        self.setWindowTitle('仿真参数设置')
+        self.setMinimumWidth(320)
+        self.setFont(QFont('Microsoft YaHei', 10))
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(16)
+        layout.setContentsMargins(24, 20, 24, 16)
+
+        title = QLabel('仿真参数设置')
+        title.setAlignment(Qt.AlignCenter)
+        title.setFont(QFont('Microsoft YaHei', 13, QFont.Bold))
+        layout.addWidget(title)
+
+        form = QFormLayout()
+        form.setSpacing(12)
+        form.setLabelAlignment(Qt.AlignRight)
+
+        # 小车数量
+        self.spin_vehicles = QSpinBox()
+        self.spin_vehicles.setRange(1, 20)
+        self.spin_vehicles.setValue(config.num_vehicles)
+        self.spin_vehicles.setMinimumHeight(32)
+        self.spin_vehicles.setFont(QFont('Microsoft YaHei', 11))
+        self.spin_vehicles.setSuffix('  辆')
+        form.addRow(QLabel('小车数量：'), self.spin_vehicles)
+
+        # 任务总数
+        self.spin_tasks = QSpinBox()
+        self.spin_tasks.setRange(1, 500)
+        self.spin_tasks.setValue(config.num_tasks)
+        self.spin_tasks.setMinimumHeight(32)
+        self.spin_tasks.setFont(QFont('Microsoft YaHei', 11))
+        self.spin_tasks.setSuffix('  个')
+        form.addRow(QLabel('任务总数：'), self.spin_tasks)
+
+        layout.addLayout(form)
+
+        # 范围提示
+        hint = QLabel('小车数量范围：1 ~ 20　　任务总数范围：1 ~ 500')
+        hint.setStyleSheet('color: gray; font-size: 9pt;')
+        hint.setAlignment(Qt.AlignCenter)
+        layout.addWidget(hint)
+
+        # 按钮
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Ok).setText('保存')
+        buttons.button(QDialogButtonBox.Cancel).setText('取消')
+        buttons.accepted.connect(self._save)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def _save(self):
+        self.config.num_vehicles = self.spin_vehicles.value()
+        self.config.num_tasks    = self.spin_tasks.value()
+        self.config.save()
+        self.accept()
+
+
 # ── 后台任务线程 ─────────────────────────────────────────────
-class SweepWorker(QThread):
-    finished = pyqtSignal(str)   # 完成后发送结果路径
+class ScheduleWorker(QThread):
+    finished = pyqtSignal(object)   # emits dict of paths
     error    = pyqtSignal(str)
 
-    def __init__(self, output_dir: str):
+    def __init__(self, output_dir: str, num_vehicles: int, num_tasks: int,
+                 metrics=None):
         super().__init__()
-        self.output_dir = output_dir
+        self.output_dir  = output_dir
+        self.num_vehicles = num_vehicles
+        self.num_tasks   = num_tasks
+        self.metrics     = metrics  # pre-existing SimMetrics, or None
 
     def run(self):
         try:
-            from experiment.sweep import run_sweep
-            run_sweep(
-                vehicle_range=[2, 4, 6, 8, 10, 12, 14],
-                num_tasks=100,
-                sim_duration=3600.0,
-                seeds=[42, 123, 137, 161, 213],
-                output_dir=self.output_dir,
-            )
-            self.finished.emit(self.output_dir)
+            from experiment.schedule import generate_schedule
+            metrics = self.metrics
+            if metrics is None or not metrics.finished_tasks:
+                from simulation.engine import run_simulation
+                metrics = run_simulation(
+                    num_vehicles=self.num_vehicles,
+                    num_tasks=self.num_tasks,
+                    sim_duration=3600.0,
+                    seed=42,
+                )
+            paths = generate_schedule(metrics, self.num_vehicles, self.output_dir)
+            self.finished.emit(paths)
         except Exception as e:
             self.error.emit(str(e))
 
@@ -94,17 +198,17 @@ class RGVMainWindow(QMainWindow):
     def __init__(self, output_dir: str):
         super().__init__()
         self.output_dir = output_dir
+        self.config     = AppConfig(os.path.join(output_dir, 'config.json'))
         self.animator   = None
-        self._anim_thread = None
-        self._sweep_worker = None
-        self._chart_worker = None
+        self._anim_thread     = None
+        self._schedule_worker = None
+        self._chart_worker    = None
 
         self.setWindowTitle('RGV 环形轨道穿梭车仿真系统')
-        self.setMinimumSize(480, 560)
+        self.setMinimumSize(500, 580)
 
         self._build_ui()
 
-        # 轮询定时器：更新任务日志
         self._poll_timer = QTimer(self)
         self._poll_timer.timeout.connect(self._poll_task_log)
         self._poll_timer.setInterval(500)
@@ -116,18 +220,36 @@ class RGVMainWindow(QMainWindow):
         root.setSpacing(12)
         root.setContentsMargins(20, 16, 20, 16)
 
-        # 标题
+        # 标题行（标题 + 设置按钮）
+        title_row = QHBoxLayout()
         title = QLabel('RGV 环形轨道穿梭车仿真系统')
         title.setAlignment(Qt.AlignCenter)
         title.setFont(QFont('Microsoft YaHei', 15, QFont.Bold))
-        root.addWidget(title)
+        title_row.addWidget(title, 1)
+
+        self.btn_settings = QPushButton('⚙ 设置')
+        self.btn_settings.setFixedSize(72, 32)
+        self.btn_settings.setFont(QFont('Microsoft YaHei', 10))
+        self.btn_settings.setStyleSheet(
+            'QPushButton{background:#f0f0f0;border:1px solid #bbb;border-radius:4px;}'
+            'QPushButton:hover{background:#e0e8f8;}'
+        )
+        self.btn_settings.clicked.connect(self._open_settings)
+        title_row.addWidget(self.btn_settings)
+        root.addLayout(title_row)
+
+        # 当前配置提示
+        self.lbl_config = QLabel()
+        self._refresh_config_label()
+        self.lbl_config.setAlignment(Qt.AlignCenter)
+        self.lbl_config.setStyleSheet('color: #555; font-size: 10pt;')
+        root.addWidget(self.lbl_config)
 
         # ── 控制按钮组 ──
         btn_group = QGroupBox('控制面板')
         btn_layout = QVBoxLayout(btn_group)
         btn_layout.setSpacing(10)
 
-        # 按钮1：开始/结束动画
         row1 = QHBoxLayout()
         self.btn_anim = QPushButton('开始动画')
         self.btn_anim.setMinimumHeight(40)
@@ -139,19 +261,17 @@ class RGVMainWindow(QMainWindow):
         row1.addWidget(self.lbl_anim_status, 3)
         btn_layout.addLayout(row1)
 
-        # 按钮2：生成调度方案
         row2 = QHBoxLayout()
         self.btn_sweep = QPushButton('生成调度方案')
         self.btn_sweep.setMinimumHeight(40)
         self.btn_sweep.setFont(QFont('Microsoft YaHei', 11))
-        self.btn_sweep.clicked.connect(self._run_sweep)
-        self.lbl_sweep_status = QLabel('运行参数扫描，保存 Excel')
+        self.btn_sweep.clicked.connect(self._run_schedule)
+        self.lbl_sweep_status = QLabel('导出调度记录、任务清单、绩效汇总')
         self.lbl_sweep_status.setStyleSheet('color: gray;')
         row2.addWidget(self.btn_sweep, 2)
         row2.addWidget(self.lbl_sweep_status, 3)
         btn_layout.addLayout(row2)
 
-        # 按钮3：生成图片
         row3 = QHBoxLayout()
         self.btn_chart = QPushButton('生成图片')
         self.btn_chart.setMinimumHeight(40)
@@ -176,12 +296,25 @@ class RGVMainWindow(QMainWindow):
         log_layout.addWidget(self.log_text)
         root.addWidget(log_group)
 
-        self._log_count = 0   # 已显示的日志条数
+        self._log_count = 0
 
-    # ── 按钮响应 ─────────────────────────────────────────────
+    def _refresh_config_label(self):
+        self.lbl_config.setText(
+            f'当前配置：小车数量 {self.config.num_vehicles} 辆　任务总数 {self.config.num_tasks} 个'
+        )
+
+    # ── 设置 ────────────────────────────────────────────────
+    def _open_settings(self):
+        dlg = SettingsDialog(self.config, self)
+        if dlg.exec_() == QDialog.Accepted:
+            self._refresh_config_label()
+            # 动画未运行时立即生效；运行中需重启后生效
+            if self._anim_thread and self._anim_thread.is_alive():
+                self.lbl_anim_status.setText('状态：运行中（重启后生效）')
+
+    # ── 动画控制 ────────────────────────────────────────────
     def _toggle_animation(self):
         if self._anim_thread and self._anim_thread.is_alive():
-            # 停止动画
             if self.animator:
                 self.animator.stop()
             self.btn_anim.setText('开始动画')
@@ -190,15 +323,14 @@ class RGVMainWindow(QMainWindow):
             self._poll_timer.stop()
             self._log_count = 0
         else:
-            # 启动动画
             self._start_animation()
 
     def _start_animation(self):
         from visualization.animator import TrackAnimator
 
         self.animator = TrackAnimator(
-            num_vehicles=8,
-            num_tasks=100,
+            num_vehicles=self.config.num_vehicles,
+            num_tasks=self.config.num_tasks,
             sim_duration=3600.0,
             seed=42,
             speed_factor=20.0,
@@ -206,7 +338,6 @@ class RGVMainWindow(QMainWindow):
 
         def _run():
             self.animator.run()
-            # 动画结束后更新按钮状态（跨线程用 QTimer.singleShot）
             from PyQt5.QtCore import QTimer as _QT
             _QT.singleShot(0, self._on_anim_done)
 
@@ -214,7 +345,9 @@ class RGVMainWindow(QMainWindow):
         self._anim_thread.start()
 
         self.btn_anim.setText('结束动画')
-        self.lbl_anim_status.setText('状态：运行中')
+        self.lbl_anim_status.setText(
+            f'状态：运行中（{self.config.num_vehicles} 辆车 / {self.config.num_tasks} 任务）'
+        )
         self.lbl_anim_status.setStyleSheet('color: green; font-weight: bold;')
         self._log_count = 0
         self._poll_timer.start()
@@ -225,24 +358,44 @@ class RGVMainWindow(QMainWindow):
         self.lbl_anim_status.setStyleSheet('color: #555;')
         self._poll_timer.stop()
 
-    def _run_sweep(self):
-        if self._sweep_worker and self._sweep_worker.isRunning():
+    # ── 调度方案 ────────────────────────────────────────────
+    def _run_schedule(self):
+        if self._schedule_worker and self._schedule_worker.isRunning():
             return
         self.btn_sweep.setEnabled(False)
-        self.lbl_sweep_status.setText('运行中，请稍候...')
+        self.lbl_sweep_status.setText('生成中，请稍候...')
         self.lbl_sweep_status.setStyleSheet('color: #a06000; font-weight: bold;')
         os.makedirs(self.output_dir, exist_ok=True)
-        self._sweep_worker = SweepWorker(self.output_dir)
-        self._sweep_worker.finished.connect(self._on_sweep_done)
-        self._sweep_worker.error.connect(self._on_worker_error)
-        self._sweep_worker.start()
 
-    def _on_sweep_done(self, out_dir: str):
+        # 优先使用动画已完成的仿真结果
+        metrics = None
+        if self.animator:
+            with self.animator._lock:
+                live = self.animator._live_metrics
+                if live and live.finished_tasks:
+                    metrics = live
+
+        self._schedule_worker = ScheduleWorker(
+            self.output_dir,
+            self.config.num_vehicles,
+            self.config.num_tasks,
+            metrics=metrics,
+        )
+        self._schedule_worker.finished.connect(self._on_schedule_done)
+        self._schedule_worker.error.connect(self._on_worker_error)
+        self._schedule_worker.start()
+
+    def _on_schedule_done(self, paths: dict):
         self.btn_sweep.setEnabled(True)
-        path = os.path.join(out_dir, 'sweep_results.xlsx')
-        self.lbl_sweep_status.setText(f'已保存：{path}')
+        self.lbl_sweep_status.setText(f'已保存至：{self.output_dir}')
         self.lbl_sweep_status.setStyleSheet('color: green;')
-        QMessageBox.information(self, '完成', f'调度方案已保存：\n{path}')
+        msg = '\n'.join([
+            '调度方案已导出：',
+            f'  调度记录：{paths.get("schedule", "")}',
+            f'  任务清单：{paths.get("task_list", "")}',
+            f'  绩效汇总：{paths.get("summary", "")}',
+        ])
+        QMessageBox.information(self, '完成', msg)
 
     def _run_chart(self):
         if self._chart_worker and self._chart_worker.isRunning():
@@ -283,7 +436,6 @@ class RGVMainWindow(QMainWindow):
             for entry in new_entries:
                 self.log_text.append(entry)
             self._log_count = len(logs)
-            # 自动滚动到底部
             self.log_text.moveCursor(QTextCursor.End)
 
     def closeEvent(self, event):

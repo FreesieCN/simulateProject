@@ -38,6 +38,7 @@ class SimMetrics:
     vehicle_idle_time: dict = field(default_factory=dict)
     throughput_log: list = field(default_factory=list)   # (sim_time, completed)
     task_log: list = field(default_factory=list)          # ["任务x，y号车，src→dst，已完成"]
+    finished_tasks: list = field(default_factory=list)    # 完成的 Task 对象列表（按完成顺序）
     sim_end_time: float = 0.0                             # 实际仿真结束时间（所有任务完成时）
 
     def throughput_per_hour(self, sim_duration: float = 0.0) -> float:
@@ -142,6 +143,7 @@ class Vehicle:
                 self.metrics.completed_tasks += 1
                 self.metrics.total_wait_time  += task.wait_time
                 self.metrics.total_cycle_time += task.cycle_time
+                self.metrics.finished_tasks.append(task)
                 self.metrics.throughput_log.append(
                     (env.now, self.metrics.completed_tasks))
                 self.metrics.task_log.append(
