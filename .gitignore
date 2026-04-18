@@ -1,0 +1,13 @@
+# 临时文件，不提交
+tmp/*
+!tmp/.gitkeep
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.env
+
+# 系统文件
+.DS_Store
+Thumbs.db

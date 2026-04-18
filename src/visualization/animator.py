@@ -1,0 +1,442 @@
+"""
+Pygame 实时动画
+
+将仿真的 state_log 回放为 2D 轨道俯视图：
+  - 轨道绘制为简化的 L 形环
+  - 每台小车以彩色圆点显示（有载=实心，空载=空心）
+  - 站台以矩形标注
+  - 右上角 KPI 面板实时显示吞吐量、等待时间
+"""
+import sys
+import os
+import math
+import threading
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
+
+import pygame
+from track.graph import (
+    TrackGraph, build_track,
+    NODE_BOTTOM_CURVE_END, NODE_BOTTOM_CURVE_START,
+    NODE_TOP_CURVE_START, NODE_TOP_CURVE_END,
+    NODE_RIGHT_CURVE_START, NODE_RIGHT_CURVE_END,
+)
+from track.layout import STATION_INFO, INBOUND_ONLY, OUTBOUND_ONLY, DUAL
+
+# ── 配色 ────────────────────────────────────────────────────
+COLOR_BG        = (245, 245, 240)
+COLOR_TRACK     = (180, 180, 180)
+COLOR_TRACK_HL  = (120, 120, 120)
+COLOR_STATION_IN  = (70, 130, 180)   # 蓝：仅入库
+COLOR_STATION_OUT = (220, 80,  80)   # 红：仅出库
+COLOR_STATION_DU  = (80, 160,  80)   # 绿：双功能
+COLOR_STATION_OCC = (255, 200,  50)  # 黄：占用中
+COLOR_VEHICLE   = [
+    (220, 50,  50), (50, 120, 220), (50, 180,  80),
+    (200, 140,  30), (140,  50, 200), (30, 180, 180),
+    (220, 100,  50), (100,  50, 220), (80, 200, 100),
+    (200, 50,  120), (50, 200, 150), (180, 180,  50),
+    (100, 100, 200), (200, 80,  150),
+]
+COLOR_TEXT      = (40,  40,  40)
+COLOR_PANEL_BG  = (255, 255, 255, 210)
+
+WINDOW_W, WINDOW_H = 1100, 720
+FPS = 30
+
+
+# ── 坐标映射（CAD mm → 屏幕像素）───────────────────────────
+# 轨道 CAD 范围（平面看线图层）
+_CAD_X_MIN, _CAD_X_MAX = 2748958, 2815000
+_CAD_Y_MIN, _CAD_Y_MAX = 694000,  776000
+
+_MARGIN = 60
+_TRACK_W = WINDOW_W - 280 - _MARGIN * 2  # 右侧留给 KPI 面板
+_TRACK_H = WINDOW_H - _MARGIN * 2
+
+_SCALE = min(_TRACK_W / (_CAD_X_MAX - _CAD_X_MIN),
+             _TRACK_H / (_CAD_Y_MAX - _CAD_Y_MIN))
+
+
+def cad_to_screen(x_mm: float, y_mm: float) -> tuple:
+    """CAD 坐标 (mm) → 屏幕像素，Y 轴翻转（CAD Y 向上，屏幕 Y 向下）"""
+    sx = int(_MARGIN + (x_mm - _CAD_X_MIN) * _SCALE)
+    sy = int(_MARGIN + (_CAD_Y_MAX - y_mm) * _SCALE)
+    return sx, sy
+
+
+def _station_screen_pos(sid: int) -> tuple:
+    info = STATION_INFO[sid]
+    return cad_to_screen(info['x'], info['y'])
+
+
+# ── 主动画类 ────────────────────────────────────────────────
+class TrackAnimator:
+    """
+    Parameters
+    ----------
+    sim_runner : callable
+        接受 (state_log: list, metrics_holder: list) 参数，
+        在后台线程运行仿真并持续追加 state_log 条目
+    speed_factor : float
+        仿真时间倍速（1=实时，10=10倍速）
+    """
+
+    def __init__(self, num_vehicles: int, num_tasks: int = 300,
+                 sim_duration: float = 3600.0, seed: int = 42,
+                 speed_factor: float = 20.0):
+        self.num_vehicles  = num_vehicles
+        self.num_tasks     = num_tasks
+        self.sim_duration  = sim_duration
+        self.seed          = seed
+        self.speed_factor  = speed_factor
+
+        self.state_log: list  = []    # (sim_time, vid, node, state)
+        self.metrics_holder: list = []  # [SimMetrics] when done
+        self._live_metrics = None       # 仿真运行中的实时 metrics 引用
+        self._sim_done = False
+        self._lock = threading.Lock()
+
+        self.track = build_track()
+
+        # 车辆当前屏幕位置 {vid: (sx, sy)}
+        self._vehicle_screen: dict = {}
+        # 站台占用状态 {sid: bool}
+        self._station_occupied: dict = {sid: False for sid in STATION_INFO}
+        self._stop_flag = False
+
+    def stop(self):
+        """外部调用：请求停止动画"""
+        self._stop_flag = True
+
+    def run(self):
+        """启动仿真线程，然后进入 Pygame 主循环"""
+        self._start_sim_thread()
+
+        pygame.init()
+        pygame.display.set_caption('RGV 环形轨道仿真')
+        screen = pygame.display.set_mode((WINDOW_W, WINDOW_H))
+        clock  = pygame.time.Clock()
+        font_s = pygame.font.SysFont('microsoftyahei', 13)
+        font_m = pygame.font.SysFont('microsoftyahei', 16)
+        font_l = pygame.font.SysFont('microsoftyahei', 20, bold=True)
+
+        # 预渲染轨道底图
+        track_surf = self._render_track(font_s)
+
+        log_idx    = 0
+        real_start = pygame.time.get_ticks()
+
+        running = True
+        while running:
+            for event in pygame.event.get():
+                if event.type == pygame.QUIT:
+                    running = False
+                elif event.type == pygame.KEYDOWN:
+                    if event.key == pygame.K_ESCAPE:
+                        running = False
+                    elif event.key == pygame.K_UP:
+                        self.speed_factor = min(self.speed_factor * 2, 200)
+                    elif event.key == pygame.K_DOWN:
+                        self.speed_factor = max(self.speed_factor / 2, 1)
+
+            if self._stop_flag:
+                running = False
+            real_ms  = pygame.time.get_ticks() - real_start
+            sim_time = real_ms / 1000.0 * self.speed_factor
+
+            # 消费 state_log 到当前仿真时刻
+            with self._lock:
+                snapshot = list(self.state_log)
+
+            while log_idx < len(snapshot):
+                t, vid, node, state = snapshot[log_idx]
+                if t > sim_time:
+                    break
+                # 更新车辆位置
+                pos = self._node_to_screen(node)
+                if pos:
+                    self._vehicle_screen[vid] = pos
+                log_idx += 1
+
+            # 绘制
+            screen.fill(COLOR_BG)
+            screen.blit(track_surf, (0, 0))
+            self._draw_vehicles(screen, font_s)
+            self._draw_kpi_panel(screen, font_m, font_l, sim_time)
+            self._draw_controls(screen, font_s)
+
+            pygame.display.flip()
+            clock.tick(FPS)
+
+            if self._sim_done and log_idx >= len(self.state_log):
+                # 仿真已完成，继续展示最终状态 5 秒后退出
+                pygame.time.delay(5000)
+                running = False
+
+        pygame.quit()
+
+    # ── 仿真线程 ──────────────────────────────────────────────
+    def _start_sim_thread(self):
+        from simulation.engine import run_simulation
+
+        def _run():
+            log = []
+            def progress_cb(env, metrics, slog):
+                with self._lock:
+                    self.state_log.extend(slog[len(self.state_log):])
+                    self._live_metrics = metrics
+
+            m = run_simulation(
+                num_vehicles=self.num_vehicles,
+                num_tasks=self.num_tasks,
+                sim_duration=self.sim_duration,
+                seed=self.seed,
+                state_log=log,
+                progress_callback=progress_cb,
+            )
+            with self._lock:
+                self.state_log.extend(log[len(self.state_log):])
+                self.metrics_holder.append(m)
+                self._live_metrics = m
+            self._sim_done = True
+
+        t = threading.Thread(target=_run, daemon=True)
+        t.start()
+
+    # ── 渲染轨道底图 ──────────────────────────────────────────
+    def _render_track(self, font) -> pygame.Surface:
+        surf = pygame.Surface((WINDOW_W, WINDOW_H), pygame.SRCALPHA)
+        surf.fill((0, 0, 0, 0))
+
+        tc = COLOR_TRACK
+        lw = 6
+
+        # ── 路径关键点（来自DXF"路径关键点"图层）────────────────
+        P1  = cad_to_screen(2761755, 770494)
+        P2  = cad_to_screen(2812064, 770494)
+        P3  = cad_to_screen(2812064, 766492)
+        P4  = cad_to_screen(2766064, 766491)
+        P5  = cad_to_screen(2764064, 696059)
+        P6  = cad_to_screen(2762064, 694059)
+        P7  = cad_to_screen(2761055, 694059)
+        P8  = cad_to_screen(2759055, 696059)
+        P9  = cad_to_screen(2764066, 764492)
+        P10 = cad_to_screen(2759057, 768492)
+
+        # ── 段1：顶部水平段 P1→P2（含站台1-12）─────────────────
+        offp1 = [P1[0] - 4, P1[1]]
+        pygame.draw.line(surf, tc, offp1, P2, lw)
+
+        # ── 段2：右端半圆 P2→P3，向右凸出
+        # center=midpoint(P2,P3)，r=竖向间距的一半
+        # pygame CCW: -pi/2(下)→+pi/2(上) 扫过右侧半圆
+        r2 = max(abs(P3[1] - P2[1]) // 2, 1)
+        c2 = ((P2[0] + P3[0]) // 2, (P2[1] + P3[1]) // 2)
+        pygame.draw.arc(surf, tc,
+                        (c2[0] - r2, c2[1] - r2, r2 * 2 + 4, r2 * 2 + 4),
+                        -math.pi * 0.5, math.pi * 0.5, lw)
+
+        # ── 段3：返回水平段 P3→P4
+        pygame.draw.line(surf, tc, P3, P4, lw)
+
+        # ── 段4：左端四分之一弧 P4→P9（水平→垂直下行）
+        # 角点=(P9.x, P4.y)，P4在右，P9在下，右下象限
+        # pygame CCW: -pi/2(下)→0(右) 扫过右下象限
+        offset4 = 13
+        offset4x = offset4
+        offset4y = offset4
+        c4 = (P9[0] + offset4x, P4[1] + offset4y)
+        r4x = abs(P4[0] - P9[0])
+        r4y = abs(P9[1] - P4[1])
+        pygame.draw.arc(surf, tc,
+                        (c4[0] - r4x, c4[1] - r4y, r4x * 2 + 2, r4y * 2 + 2),
+                        math.pi * 0.5, -math.pi, lw)
+
+        # ── 段5：外侧垂直下行 P9→P5（含站台13-33）
+        offp5 = [P5[0], P5[1] + 4]
+        pygame.draw.line(surf, tc, P9, offp5, lw)
+
+        # ── 段6a：底部右侧四分之一弧 P5→P6（垂直下行→左行）
+        # 角点=(P6.x, P5.y)，P5在右，P6在下，右下象限
+        # pygame CCW: -pi/2(下)→0(右)
+        offset5 = 2
+        c6a = (P6[0] + offset5, P5[1] + offset5)
+        r6ax = abs(P5[0] - P6[0])
+        r6ay = abs(P6[1] - P5[1])
+        pygame.draw.arc(surf, tc,
+                        (c6a[0] - r6ax, c6a[1] - r6ay, r6ax * 2 + 2, r6ay * 2 + 2),
+                        -math.pi * 0.5, 0, lw)
+
+        # ── 段6b：底部水平直线 P6→P7
+        offp6b = [P6[0] + 4, P6[1]]
+        offp7b = [P7[0] - 4, P7[1]]
+        pygame.draw.line(surf, tc, offp6b, offp7b, lw)
+
+        # ── 段6c：底部左侧四分之一弧 P7→P8（左行→垂直上行）
+        # 角点=(P8.x, P7.y)，P7在右，P8在上，右上象限
+        # pygame CCW: 0(右)→+pi/2(上)
+        offset6cx = 13
+        offset6cy = 10
+        c6c = (P8[0] + offset6cx, P7[1] - offset6cy)
+        r6cx = abs(P7[0] - P8[0])
+        r6cy = abs(P8[1] - P7[1])
+        pygame.draw.arc(surf, tc,
+                        (c6c[0] - r6cx, c6c[1] - r6cy, r6cx * 2, r6cy * 2),
+                        -math.pi, -math.pi * 0.5, lw)
+
+        # ── 段7：内侧垂直上行 P8→P10
+        offp8 = [P8[0], P8[1] + 5]
+        pygame.draw.line(surf, tc, offp8, P10, lw)
+
+        # ── 段8：左端四分之一弧 P10→P1（垂直上行→水平右行）
+        # 角点=(P10.x, P1.y)，P10在下，P1在右，右下象限（椭圆）
+        # pygame CCW: -pi/2(下)→0(右)
+        c8 = (P10[0], P1[1])
+        r8x = abs(P1[0] - P10[0])
+        r8y = abs(P10[1] - P1[1])
+        pygame.draw.arc(surf, tc,
+                        (c8[0] - r8x + 18, c8[1] - r8y + 12, r8x * 2, r8y * 2 + 14),
+                        math.pi * 0.5, -math.pi, lw)
+
+        # ── 方向箭头 ──────────────────────────────────────────
+        _draw_arrow(surf, P1, P2, tc)          # 顶部→右
+        _draw_arrow(surf, P3, P4, tc)          # 返回←左
+        _draw_arrow(surf, P9, P5, tc)          # 外侧↓下行
+        _draw_arrow(surf, P8, P10, tc)         # 内侧↑上行
+
+        # ── 绘制站台（20×20px，大于小车圆点）────────────────────
+        for sid, info in STATION_INFO.items():
+            sx, sy = cad_to_screen(info['x'], info['y'])
+            func = info['func']
+            color = (COLOR_STATION_IN  if func == INBOUND_ONLY else
+                     COLOR_STATION_OUT if func == OUTBOUND_ONLY else
+                     COLOR_STATION_DU)
+            pygame.draw.rect(surf, color, (sx - 10, sy - 10, 20, 20))
+            pygame.draw.rect(surf, (80, 80, 80), (sx - 10, sy - 10, 20, 20), 1)
+            lbl = font.render(str(sid), True, COLOR_TEXT)
+            surf.blit(lbl, (sx + 12, sy - 6))
+
+        return surf
+
+    def _draw_vehicles(self, screen, font):
+        for vid, (sx, sy) in self._vehicle_screen.items():
+            color = COLOR_VEHICLE[vid % len(COLOR_VEHICLE)]
+            pygame.draw.circle(screen, color, (sx, sy), 9)
+            pygame.draw.circle(screen, (255, 255, 255), (sx, sy), 9, 2)
+            lbl = font.render(str(vid), True, (255, 255, 255))
+            screen.blit(lbl, (sx - 4, sy - 6))
+
+    def _draw_kpi_panel(self, screen, font_m, font_l, sim_time: float):
+        panel_x = WINDOW_W - 260
+        panel_h = WINDOW_H - 20
+        panel_rect = pygame.Rect(panel_x, 10, 245, panel_h)
+        panel_surf = pygame.Surface((245, panel_h), pygame.SRCALPHA)
+        panel_surf.fill((255, 255, 255, 200))
+        screen.blit(panel_surf, (panel_x, 10))
+        pygame.draw.rect(screen, (180, 180, 180), panel_rect, 1)
+
+        with self._lock:
+            mholder = list(self.metrics_holder)
+            log_snap = list(self.state_log)
+            live = self._live_metrics
+            task_log = list(live.task_log) if live else []
+
+        completed = live.completed_tasks if live else sum(
+            1 for _, _, node, state in log_snap if state == 'done')
+
+        lines = [
+            ('RGV 仿真状态', font_l, (40, 40, 40)),
+            (f'仿真时间: {sim_time/60:.1f} min', font_m, (80, 80, 80)),
+            (f'小车数量: {self.num_vehicles}', font_m, (80, 80, 80)),
+            (f'完成任务: {completed}', font_m, (20, 120, 20)),
+            (f'吞吐量: {completed/(max(sim_time,1)/3600):.1f} 件/h', font_m, (20, 80, 160)),
+            (f'倍速: {self.speed_factor:.0f}x  (↑↓调节)', font_m, (120, 80, 20)),
+        ]
+
+        y = 20
+        for text, fnt, color in lines:
+            surf = fnt.render(text, True, color)
+            screen.blit(surf, (panel_x + 10, 10 + y))
+            y += surf.get_height() + 6
+
+        # 图例
+        y += 6
+        for label, color in [('仅入库站', COLOR_STATION_IN),
+                              ('仅出库站', COLOR_STATION_OUT),
+                              ('双功能站', COLOR_STATION_DU)]:
+            pygame.draw.rect(screen, color, (panel_x + 10, 10 + y, 14, 14))
+            lbl = font_m.render(label, True, COLOR_TEXT)
+            screen.blit(lbl, (panel_x + 30, 10 + y - 1))
+            y += 22
+
+        # 任务完成日志（最新8条）
+        y += 10
+        divider_y = 10 + y
+        pygame.draw.line(screen, (180, 180, 180),
+                         (panel_x + 5, divider_y), (panel_x + 240, divider_y), 1)
+        y += 8
+        log_title = font_m.render('完成记录:', True, (60, 60, 60))
+        screen.blit(log_title, (panel_x + 10, 10 + y))
+        y += log_title.get_height() + 4
+
+        font_log = pygame.font.SysFont('microsoftyahei', 11)
+        recent = task_log[-8:] if len(task_log) >= 8 else task_log
+        for entry in recent:
+            s = font_log.render(entry, True, (50, 100, 50))
+            screen.blit(s, (panel_x + 8, 10 + y))
+            y += s.get_height() + 3
+
+    def _draw_controls(self, screen, font):
+        hint = font.render('ESC 退出 | ↑↓ 调节速度', True, (120, 120, 120))
+        screen.blit(hint, (10, WINDOW_H - 25))
+
+    def _node_to_screen(self, node) -> tuple | None:
+        """将轨道节点映射到屏幕坐标"""
+        if isinstance(node, int) and node in STATION_INFO:
+            info = STATION_INFO[node]
+            return cad_to_screen(info['x'], info['y'])
+        special = {
+            NODE_BOTTOM_CURVE_END:   (2759055, 696059),   # P8：底部弯道末端→内侧上行起点
+            NODE_BOTTOM_CURVE_START: (2764064, 696059),   # P5：外侧下行底端
+            NODE_TOP_CURVE_START:    (2759057, 768492),   # P10：内侧上行顶端
+            NODE_TOP_CURVE_END:      (2761755, 770494),   # P1：顶部水平段左端
+            NODE_RIGHT_CURVE_START:  (2812064, 770494),   # P2：顶部水平段右端
+            NODE_RIGHT_CURVE_END:    (2812064, 766492),   # P3：右侧半圆末端
+        }
+        if node in special:
+            return cad_to_screen(*special[node])
+        return None
+
+
+def _draw_arrow(surf, p1, p2, color, size=8):
+    """在线段终点绘制方向箭头"""
+    dx, dy = p2[0] - p1[0], p2[1] - p1[1]
+    length = math.sqrt(dx*dx + dy*dy)
+    if length < 1:
+        return
+    ux, uy = dx/length, dy/length
+    mid = ((p1[0]+p2[0])//2, (p1[1]+p2[1])//2)
+    tip = (mid[0] + int(ux*size), mid[1] + int(uy*size))
+    left  = (mid[0] + int(-uy*size*0.5 - ux*size*0.5),
+             mid[1] + int( ux*size*0.5 - uy*size*0.5))
+    right = (mid[0] + int( uy*size*0.5 - ux*size*0.5),
+             mid[1] + int(-ux*size*0.5 - uy*size*0.5))
+    pygame.draw.polygon(surf, color, [tip, left, right])
+
+
+def launch_animation(num_vehicles: int = 8, num_tasks: int = 300,
+                     sim_duration: float = 3600.0, seed: int = 42,
+                     speed_factor: float = 20.0):
+    """便捷启动函数"""
+    animator = TrackAnimator(
+        num_vehicles=num_vehicles,
+        num_tasks=num_tasks,
+        sim_duration=sim_duration,
+        seed=seed,
+        speed_factor=speed_factor,
+    )
+    animator.run()
+
+
+if __name__ == '__main__':
+    launch_animation(num_vehicles=8)
