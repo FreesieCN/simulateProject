@@ -181,7 +181,7 @@ class TrackAnimator:
             clock.tick(FPS)
 
             if self._sim_done and log_idx >= len(self.state_log):
-                # 仿真已完成，继续展示最终状态 5 秒后退出
+                # 所有任务完成，继续展示最终状态 5 秒后退出
                 pygame.time.delay(5000)
                 running = False
 
@@ -364,20 +364,32 @@ class TrackAnimator:
         pygame.draw.rect(screen, (180, 180, 180), panel_rect, 1)
 
         with self._lock:
-            mholder = list(self.metrics_holder)
-            log_snap = list(self.state_log)
             live = self._live_metrics
             task_log = list(live.task_log) if live else []
 
-        completed = live.completed_tasks if live else sum(
-            1 for _, _, node, state in log_snap if state == 'done')
+        # 已回放到当前 sim_time 的完成任务数（从 throughput_log 推算）
+        if live and live.throughput_log:
+            completed = 0
+            for t_done, cnt in live.throughput_log:
+                if t_done <= sim_time:
+                    completed = cnt
+                else:
+                    break
+        else:
+            completed = 0
+
+        # 显示时间：任务全部完成后固定显示实际耗时，否则显示回放时间
+        end_t = live.sim_end_time if live else 0.0
+        all_done = (completed >= self.num_tasks)
+        display_time = end_t if (end_t > 0 and all_done) else sim_time
+        throughput = completed / (max(display_time, 1) / 3600)
 
         lines = [
-            ('RGV 仿真状态', font_l, (40, 40, 40)),
-            (f'仿真时间: {sim_time/60:.1f} min', font_m, (80, 80, 80)),
+            ('RGV 仿真结果', font_l, (40, 40, 40)),
+            (f'仿真时间: {display_time/60:.1f} min', font_m, (80, 80, 80)),
             (f'小车数量: {self.num_vehicles}', font_m, (80, 80, 80)),
-            (f'完成任务: {completed}', font_m, (20, 120, 20)),
-            (f'吞吐量: {completed/(max(sim_time,1)/3600):.1f} 件/h', font_m, (20, 80, 160)),
+            (f'完成任务: {completed} / {self.num_tasks}', font_m, (20, 120, 20)),
+            (f'吞吐量: {throughput:.1f} 件/h', font_m, (20, 80, 160)),
             (f'倍速: {self.speed_factor:.0f}x  (↑↓调节)', font_m, (120, 80, 20)),
         ]
 
@@ -397,12 +409,13 @@ class TrackAnimator:
             screen.blit(lbl, (panel_x + 30, 10 + y - 1))
             y += 22
 
-        # 任务完成日志（全量，可滚动）
+        # 任务完成日志（只显示当前回放时刻已完成的条目）
+        visible_log = task_log[:completed]
         y += 10
         pygame.draw.line(screen, (180, 180, 180),
                          (panel_x + 5, 10 + y), (panel_x + 240, 10 + y), 1)
         y += 8
-        log_title = font_m.render(f'完成记录 ({len(task_log)} 条):', True, (60, 60, 60))
+        log_title = font_m.render(f'完成记录 ({len(visible_log)} 条):', True, (60, 60, 60))
         screen.blit(log_title, (panel_x + 10, 10 + y))
         y += log_title.get_height() + 4
 
@@ -417,12 +430,12 @@ class TrackAnimator:
         max_lines = max(1, log_area_h // line_h)
 
         # 计算滚动范围
-        total = len(task_log)
+        total = len(visible_log)
         max_scroll = max(0, total - max_lines)
         self._log_scroll = min(self._log_scroll, max_scroll)
         start = total - max_lines - self._log_scroll
         start = max(0, start)
-        visible = task_log[start: start + max_lines]
+        visible = visible_log[start: start + max_lines]
 
         # 裁剪绘制区域
         clip_rect = pygame.Rect(panel_x + 4, log_area_top, 240, log_area_h)
@@ -485,7 +498,7 @@ def _draw_arrow(surf, p1, p2, color, size=8):
     pygame.draw.polygon(surf, color, [tip, left, right])
 
 
-def launch_animation(num_vehicles: int = 8, num_tasks: int = 300,
+def launch_animation(num_vehicles: int = 8, num_tasks: int = 100,
                      sim_duration: float = 3600.0, seed: int = 42,
                      speed_factor: float = 20.0):
     """便捷启动函数"""

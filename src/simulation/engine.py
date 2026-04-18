@@ -38,11 +38,13 @@ class SimMetrics:
     vehicle_idle_time: dict = field(default_factory=dict)
     throughput_log: list = field(default_factory=list)   # (sim_time, completed)
     task_log: list = field(default_factory=list)          # ["任务x，y号车，src→dst，已完成"]
+    sim_end_time: float = 0.0                             # 实际仿真结束时间（所有任务完成时）
 
-    def throughput_per_hour(self, sim_duration: float) -> float:
-        if sim_duration <= 0:
+    def throughput_per_hour(self, sim_duration: float = 0.0) -> float:
+        t = self.sim_end_time if self.sim_end_time > 0 else sim_duration
+        if t <= 0:
             return 0.0
-        return self.completed_tasks / (sim_duration / 3600.0)
+        return self.completed_tasks / (t / 3600.0)
 
     def avg_wait(self) -> float:
         if self.completed_tasks == 0:
@@ -146,6 +148,11 @@ class Vehicle:
                     f"任务{self.metrics.completed_tasks}，{self.vid}号小车，"
                     f"{task.src_station}号站台→{task.dst_station}号站台，已完成"
                 )
+                # 所有任务完成时记录结束时间并触发终止事件
+                if self.metrics.completed_tasks >= self.num_tasks:
+                    self.metrics.sim_end_time = env.now
+                    if not self.scheduler.done_event.triggered:
+                        self.scheduler.done_event.succeed()
                 self.busy = False
 
             else:
@@ -224,7 +231,9 @@ class Vehicle:
         return 1.5
 
     def _pick_time(self, task: Task) -> float:
-        if task.area == 'A1' and task.task_type == TaskType.INBOUND:
+        # 拣选时间取决于卸货站台所在区域，而非任务的来源区域
+        dst_area = STATION_INFO.get(task.dst_station, {}).get('area', '')
+        if dst_area == 'A1' and task.task_type == TaskType.INBOUND:
             return PICK_TIME_A1
         return PICK_TIME_A2A3
 
@@ -240,6 +249,7 @@ class Scheduler:
         self.env   = env
         self.track = track
         self.tasks: deque[Task] = deque()
+        self.done_event = env.event()   # 所有任务完成时触发
 
         # 所有节点（站台 + 路径节点 + 停车节点）均有容量=1的令牌资源
         self.node_res: dict = {}
@@ -287,20 +297,20 @@ def run_simulation(
     progress_callback=None,
 ) -> SimMetrics:
     """
-    运行一次仿真
+    运行一次仿真，直到所有任务完成为止（不受 sim_duration 硬截断）。
 
     Parameters
     ----------
     num_vehicles  : int    小车数量
     num_tasks     : int    任务总数
-    sim_duration  : float  仿真时长（秒）
+    sim_duration  : float  任务注入窗口（秒）；任务在此时间范围内均匀投放
     seed          : int    随机种子
     state_log     : list   可选，收集 (time, vid, node, state) 记录
     progress_callback : callable(env, metrics, state_log) 每10s调用一次
 
     Returns
     -------
-    SimMetrics
+    SimMetrics  （metrics.sim_end_time 为实际完成时间）
     """
     env     = simpy.Environment()
     track   = build_track()
@@ -308,7 +318,7 @@ def run_simulation(
     if state_log is None:
         state_log = []
 
-    # 生成任务（均匀分布在仿真时间内）
+    # 任务在 sim_duration 内均匀注入
     gen = TaskGenerator(total_tasks=num_tasks, seed=seed)
     tasks = gen.generate()
     interval = sim_duration / len(tasks)
@@ -323,7 +333,7 @@ def run_simulation(
     for v in vehicles:
         scheduler.register_vehicle(v)
 
-    # 任务注入进程（按 created_at 注入）
+    # 任务注入进程
     def task_injector():
         for task in sorted(tasks, key=lambda t: t.created_at):
             yield env.timeout(max(0, task.created_at - env.now))
@@ -341,5 +351,6 @@ def run_simulation(
     if progress_callback:
         env.process(progress_process())
 
-    env.run(until=sim_duration)
+    # 运行直到所有任务完成（done_event 触发），无硬性时间上限
+    env.run(until=scheduler.done_event)
     return metrics

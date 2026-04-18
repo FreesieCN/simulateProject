@@ -198,7 +198,7 @@ class RGVMainWindow(QMainWindow):
 
         self.animator = TrackAnimator(
             num_vehicles=8,
-            num_tasks=300,
+            num_tasks=100,
             sim_duration=3600.0,
             seed=42,
             speed_factor=20.0,

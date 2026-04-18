@@ -79,19 +79,20 @@ def run_sweep(
                 sim_duration=sim_duration,
                 seed=seed,
             )
-            tp_list.append(m.throughput_per_hour(sim_duration))
+            tp_list.append(m.throughput_per_hour())
             wait_list.append(m.avg_wait())
             cycle_list.append(m.avg_cycle())
             comp_list.append(m.completed_tasks)
 
-            # 车辆平均利用率
+            # 车辆平均利用率（基于实际仿真结束时间）
             total_busy = sum(m.vehicle_busy_time.values())
-            util = total_busy / (n * sim_duration) * 100  # %
+            actual_t = m.sim_end_time if m.sim_end_time > 0 else sim_duration
+            util = total_busy / (n * actual_t) * 100  # %
             util_list.append(util)
 
             done += 1
             print(f"  [{done}/{total}] 车辆数={n}, 种子={seed}: "
-                  f"完成={m.completed_tasks}, 吞吐={tp_list[-1]:.1f}/h")
+                  f"完成={m.completed_tasks}, 耗时={m.sim_end_time:.0f}s, 吞吐={tp_list[-1]:.1f}/h")
 
         import statistics
         records.append({

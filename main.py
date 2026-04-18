@@ -27,13 +27,14 @@ _fix_qt_plugin_path()
 
 def cmd_quick():
     from simulation.engine import run_simulation
-    print("── 快速仿真（8辆车，300任务，1小时）──")
+    print("── 快速仿真（8辆车，100任务）──")
     m = run_simulation(num_vehicles=8, num_tasks=100, sim_duration=3600, seed=42)
     print(f"  完成任务数 : {m.completed_tasks}")
-    print(f"  吞吐量     : {m.throughput_per_hour(3600):.1f} 件/h")
+    print(f"  实际耗时   : {m.sim_end_time:.1f} s ({m.sim_end_time/60:.1f} min)")
+    print(f"  吞吐量     : {m.throughput_per_hour():.1f} 件/h")
     print(f"  平均等待   : {m.avg_wait():.1f} s")
     print(f"  平均周期   : {m.avg_cycle():.1f} s")
-    util = sum(m.vehicle_busy_time.values()) / (8 * 3600) * 100
+    util = sum(m.vehicle_busy_time.values()) / (8 * m.sim_end_time) * 100
     print(f"  车辆利用率 : {util:.1f} %")
 
 
