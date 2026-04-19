@@ -141,8 +141,11 @@ class Vehicle:
                 task.finished_at = env.now
                 self.metrics.vehicle_busy_time[self.vid] += env.now - t0
                 self.metrics.completed_tasks += 1
-                self.metrics.total_wait_time  += task.wait_time
-                self.metrics.total_cycle_time += task.cycle_time
+                # GA预调度模式下 created_at 为计划时间，等待/周期时间用实际执行跨度
+                wait = max(0.0, task.wait_time)
+                cycle = task.finished_at - task.started_at + wait
+                self.metrics.total_wait_time  += wait
+                self.metrics.total_cycle_time += max(0.0, task.cycle_time)
                 self.metrics.finished_tasks.append(task)
                 self.metrics.throughput_log.append(
                     (env.now, self.metrics.completed_tasks))
@@ -158,14 +161,27 @@ class Vehicle:
                 self.busy = False
 
             else:
-                # 空载循环：移动到下一个节点
-                next_nd = self._next_node()
-                if next_nd is None:
-                    yield env.timeout(1.0)
-                    continue
-                idle_t0 = env.now
-                yield env.process(self._drive_to(next_nd))
-                self.metrics.vehicle_idle_time[self.vid] += env.now - idle_t0
+                if self.scheduler._pre_assigned:
+                    # 预分配模式：本车私有队列暂无任务，驶回停车位等待
+                    target_park = PARKING_NODES[self.vid % len(PARKING_NODES)]
+                    if self.current_node != target_park:
+                        idle_t0 = env.now
+                        yield env.process(self._drive_to(target_park))
+                        self.metrics.vehicle_idle_time[self.vid] += env.now - idle_t0
+                    else:
+                        # 已在停车位，等待其他车完成触发 done_event
+                        idle_t0 = env.now
+                        yield env.timeout(1.0)
+                        self.metrics.vehicle_idle_time[self.vid] += env.now - idle_t0
+                else:
+                    # 在线模式：空载循环行驶
+                    next_nd = self._next_node()
+                    if next_nd is None:
+                        yield env.timeout(1.0)
+                        continue
+                    idle_t0 = env.now
+                    yield env.process(self._drive_to(next_nd))
+                    self.metrics.vehicle_idle_time[self.vid] += env.now - idle_t0
 
     def _next_node(self):
         """返回序列中当前节点之后的下一个节点"""
@@ -245,7 +261,7 @@ class Vehicle:
 
 # ── 调度器 ──────────────────────────────────────────────────
 class Scheduler:
-    """最近空车优先调度器，小车主动轮询任务（空闲时循环行驶）"""
+    """调度器：支持在线最近任务模式和 GA 预分配模式"""
 
     def __init__(self, env: simpy.Environment, track: TrackGraph):
         self.env   = env
@@ -263,15 +279,29 @@ class Scheduler:
         ]:
             self.node_res[nid] = simpy.Resource(env, capacity=1)
         for pk in PARKING_NODES:
-            self.node_res[pk] = simpy.Resource(env, capacity=1)
+            self.node_res[pk] = simpy.Resource(env, capacity=len(PARKING_NODES))
 
         self._vehicles: dict[int, 'Vehicle'] = {}
+        # GA 预分配模式：每辆车的私有有序任务队列
+        self._pre_assigned: dict[int, deque] = {}
+
+    def load_pre_schedule(self, schedule: dict):
+        """加载 GA 预调度结果，启用预分配模式"""
+        self._pre_assigned = {vid: deque(tasks) for vid, tasks in schedule.items()}
 
     def register_vehicle(self, vehicle: 'Vehicle'):
         self._vehicles[vehicle.vid] = vehicle
 
     def try_assign_task(self, vid: int) -> 'Task | None':
-        """非阻塞：若有任务则分配最近任务，否则返回 None"""
+        """
+        非阻塞任务分配。
+        预分配模式：从本车私有队列头部取任务。
+        在线模式：选全局队列中行驶时间最短的任务。
+        """
+        if self._pre_assigned:
+            q = self._pre_assigned.get(vid, deque())
+            return q.popleft() if q else None
+        # 在线最近任务策略
         if not self.tasks:
             return None
         vehicle = self._vehicles[vid]
@@ -297,6 +327,7 @@ def run_simulation(
     seed: int = 42,
     state_log: list | None = None,
     progress_callback=None,
+    use_ga: bool = False,
 ) -> SimMetrics:
     """
     运行一次仿真，直到所有任务完成为止（不受 sim_duration 硬截断）。
@@ -309,6 +340,7 @@ def run_simulation(
     seed          : int    随机种子
     state_log     : list   可选，收集 (time, vid, node, state) 记录
     progress_callback : callable(env, metrics, state_log) 每10s调用一次
+    use_ga        : bool   True=HybridGA预调度；False=在线最近任务策略
 
     Returns
     -------
@@ -329,17 +361,24 @@ def run_simulation(
 
     scheduler = Scheduler(env, track)
 
+    # GA 预调度（仿真前离线计算，替换在线最近任务策略）
+    if use_ga:
+        from simulation.ga_scheduler import compute_schedule
+        pre_schedule = compute_schedule(tasks, num_vehicles, track, seed=seed)
+        scheduler.load_pre_schedule(pre_schedule)
+
     # 创建小车（从各自停车位出发）
     vehicles = [Vehicle(i, env, track, scheduler, metrics, state_log, num_tasks)
                 for i in range(num_vehicles)]
     for v in vehicles:
         scheduler.register_vehicle(v)
 
-    # 任务注入进程
+    # 任务注入进程（GA模式下仍注入以维持 created_at 时间戳，但调度器忽略全局队列）
     def task_injector():
         for task in sorted(tasks, key=lambda t: t.created_at):
             yield env.timeout(max(0, task.created_at - env.now))
-            scheduler.inject_task(task)
+            if not scheduler._pre_assigned:
+                scheduler.inject_task(task)
 
     env.process(task_injector())
 
