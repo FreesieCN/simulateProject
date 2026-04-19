@@ -193,6 +193,31 @@ class ChartWorker(QThread):
             self.error.emit(str(e))
 
 
+class ComparisonWorker(QThread):
+    finished = pyqtSignal(str)   # emits image path
+    error    = pyqtSignal(str)
+
+    def __init__(self, output_dir: str, num_tasks: int, vehicle_range: list):
+        super().__init__()
+        self.output_dir    = output_dir
+        self.num_tasks     = num_tasks
+        self.vehicle_range = vehicle_range
+
+    def run(self):
+        try:
+            from experiment.sweep import run_sweep
+            run_sweep(
+                vehicle_range=self.vehicle_range,
+                num_tasks=self.num_tasks,
+                sim_duration=3600.0,
+                seeds=[42, 123, 137, 161, 213],
+                output_dir=self.output_dir,
+            )
+            self.finished.emit(os.path.join(self.output_dir, 'sweep_chart.png'))
+        except Exception as e:
+            self.error.emit(str(e))
+
+
 # ── 主窗口 ───────────────────────────────────────────────────
 class RGVMainWindow(QMainWindow):
     def __init__(self, output_dir: str):
@@ -203,6 +228,7 @@ class RGVMainWindow(QMainWindow):
         self._anim_thread     = None
         self._schedule_worker = None
         self._chart_worker    = None
+        self._comparison_worker = None
 
         self.setWindowTitle('RGV 环形轨道穿梭车仿真系统')
         self.setMinimumSize(500, 580)
@@ -272,16 +298,17 @@ class RGVMainWindow(QMainWindow):
         row2.addWidget(self.lbl_sweep_status, 3)
         btn_layout.addLayout(row2)
 
-        # row3 = QHBoxLayout()
-        # self.btn_chart = QPushButton('生成图片')
-        # self.btn_chart.setMinimumHeight(40)
-        # self.btn_chart.setFont(QFont('Microsoft YaHei', 11))
-        # self.btn_chart.clicked.connect(self._run_chart)
-        # self.lbl_chart_status = QLabel('保存 sweep_chart.png')
-        # self.lbl_chart_status.setStyleSheet('color: gray;')
-        # row3.addWidget(self.btn_chart, 2)
-        # row3.addWidget(self.lbl_chart_status, 3)
-        # btn_layout.addLayout(row3)
+        row3 = QHBoxLayout()
+        self.btn_comparison = QPushButton('生成对比结果')
+        self.btn_comparison.setMinimumHeight(40)
+        self.btn_comparison.setFont(QFont('Microsoft YaHei', 11))
+        self.btn_comparison.clicked.connect(self._run_comparison)
+        self.lbl_comparison_status = QLabel('多车辆数仿真对比，保存图表')
+        self.lbl_comparison_status.setStyleSheet('color: gray;')
+        row3.addWidget(self.btn_comparison, 2)
+        row3.addWidget(self.lbl_comparison_status, 3)
+        btn_layout.addLayout(row3)
+
 
         root.addWidget(btn_group)
 
@@ -419,6 +446,35 @@ class RGVMainWindow(QMainWindow):
         self.btn_chart.setEnabled(True)
         self.lbl_sweep_status.setStyleSheet('color: red;')
         self.lbl_chart_status.setStyleSheet('color: red;')
+        QMessageBox.critical(self, '错误', msg)
+
+    # ── 对比结果 ────────────────────────────────────────────
+    def _run_comparison(self):
+        if self._comparison_worker and self._comparison_worker.isRunning():
+            return
+        self.btn_comparison.setEnabled(False)
+        self.lbl_comparison_status.setText('仿真中，请稍候...')
+        self.lbl_comparison_status.setStyleSheet('color: #a06000; font-weight: bold;')
+        os.makedirs(self.output_dir, exist_ok=True)
+        self._comparison_worker = ComparisonWorker(
+            self.output_dir,
+            self.config.num_tasks,
+            vehicle_range=[2, 4, 6, 8, 10, 12, 14],
+        )
+        self._comparison_worker.finished.connect(self._on_comparison_done)
+        self._comparison_worker.error.connect(self._on_comparison_error)
+        self._comparison_worker.start()
+
+    def _on_comparison_done(self, img_path: str):
+        self.btn_comparison.setEnabled(True)
+        self.lbl_comparison_status.setText(f'已保存：{img_path}')
+        self.lbl_comparison_status.setStyleSheet('color: green;')
+        QMessageBox.information(self, '完成', f'对比图表已保存：\n{img_path}')
+
+    def _on_comparison_error(self, msg: str):
+        self.btn_comparison.setEnabled(True)
+        self.lbl_comparison_status.setText('生成失败')
+        self.lbl_comparison_status.setStyleSheet('color: red;')
         QMessageBox.critical(self, '错误', msg)
 
     # ── 任务日志轮询 ─────────────────────────────────────────

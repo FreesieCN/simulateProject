@@ -159,6 +159,7 @@ def _export_task_list(num_tasks: int, seed: int, output_dir: str):
 
 
 
+def _plot_results(df, output_dir: str):
     """绘制四张对比图"""
     fig, axes = plt.subplots(2, 2, figsize=(12, 9))
     fig.suptitle('RGV 系统仿真 — 不同车辆数性能对比', fontsize=14, fontweight='bold')
