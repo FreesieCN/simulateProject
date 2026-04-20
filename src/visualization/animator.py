@@ -86,12 +86,13 @@ class TrackAnimator:
 
     def __init__(self, num_vehicles: int, num_tasks: int = 100,
                  sim_duration: float = 3600.0, seed: int = 42,
-                 speed_factor: float = 20.0):
+                 speed_factor: float = 20.0, use_ga: bool = True):
         self.num_vehicles  = num_vehicles
         self.num_tasks     = num_tasks
         self.sim_duration  = sim_duration
         self.seed          = seed
         self.speed_factor  = speed_factor
+        self.use_ga        = use_ga
 
         self.state_log: list  = []    # (sim_time, vid, node, state)
         self.metrics_holder: list = []  # [SimMetrics] when done
@@ -205,6 +206,7 @@ class TrackAnimator:
                 seed=self.seed,
                 state_log=log,
                 progress_callback=progress_cb,
+                use_ga=self.use_ga,
             )
             with self._lock:
                 self.state_log.extend(log[len(self.state_log):])
@@ -500,7 +502,7 @@ def _draw_arrow(surf, p1, p2, color, size=8):
 
 def launch_animation(num_vehicles: int = 8, num_tasks: int = 100,
                      sim_duration: float = 3600.0, seed: int = 42,
-                     speed_factor: float = 20.0):
+                     speed_factor: float = 20.0, use_ga: bool = True):
     """便捷启动函数"""
     animator = TrackAnimator(
         num_vehicles=num_vehicles,
@@ -508,6 +510,7 @@ def launch_animation(num_vehicles: int = 8, num_tasks: int = 100,
         sim_duration=sim_duration,
         seed=seed,
         speed_factor=speed_factor,
+        use_ga=use_ga,
     )
     animator.run()
 

@@ -205,15 +205,15 @@ class ComparisonWorker(QThread):
 
     def run(self):
         try:
-            from experiment.sweep import run_sweep
-            run_sweep(
+            from experiment.sweep import run_comparison_sweep
+            run_comparison_sweep(
                 vehicle_range=self.vehicle_range,
                 num_tasks=self.num_tasks,
                 sim_duration=3600.0,
                 seeds=[42, 123, 137, 161, 213],
                 output_dir=self.output_dir,
             )
-            self.finished.emit(os.path.join(self.output_dir, 'sweep_chart.png'))
+            self.finished.emit(os.path.join(self.output_dir, 'comparison_chart.png'))
         except Exception as e:
             self.error.emit(str(e))
 
@@ -361,6 +361,7 @@ class RGVMainWindow(QMainWindow):
             sim_duration=3600.0,
             seed=42,
             speed_factor=20.0,
+            use_ga=True,
         )
 
         def _run():
