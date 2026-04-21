@@ -660,7 +660,7 @@ def _draw_arrow(surf, p1, p2, color, size=8):
 def launch_animation(num_vehicles: int = 8, num_tasks: int = 100,
                      sim_duration: float = 3600.0, seed: int = 42,
                      speed_factor: float = 20.0, use_ga: bool = True):
-    """便捷启动函数"""
+    """便捷启动函数，便于测试"""
     animator = TrackAnimator(
         num_vehicles=num_vehicles,
         num_tasks=num_tasks,
