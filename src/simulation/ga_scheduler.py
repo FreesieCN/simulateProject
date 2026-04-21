@@ -56,7 +56,7 @@ class _HybridGA:
 
     # ── 遗传算法参数（与论文一致）──
     POPULATION_SIZE = 100
-    MAX_GENERATIONS  = 500
+    MAX_GENERATIONS  = 50
     ELITE_SIZE       = 2
     k1, k2           = 0.9, 0.8   # 交叉概率
     k3, k4           = 0.2, 0.1   # 变异概率

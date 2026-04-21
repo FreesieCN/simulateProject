@@ -96,10 +96,22 @@ class Vehicle:
         parked = False
 
         while True:
-            # 检查是否所有任务已完成 → 驶入停车位
+            # 所有任务完成后，绕行一圈再停入停车位
             if not parked and self.metrics.completed_tasks >= self.num_tasks:
                 target_park = PARKING_NODES[self.vid % len(PARKING_NODES)]
+                # 先走到轨道上任意一个非停车段节点（TC_S），再绕回停车位
+                # 直接 _drive_to(target_park)：单向环路径自然绕一整圈
                 if self.current_node != target_park:
+                    yield env.process(self._drive_to(target_park))
+                else:
+                    # 已在停车位，绕行一圈：先走到下一个节点再回来
+                    seq = self.track.station_sequence
+                    try:
+                        idx = seq.index(self.current_node)
+                    except ValueError:
+                        idx = 0
+                    next_nd = seq[(idx + 1) % len(seq)]
+                    yield env.process(self._drive_to(next_nd))
                     yield env.process(self._drive_to(target_park))
                 parked = True
                 self._log(self.current_node, 'parked')
@@ -161,27 +173,14 @@ class Vehicle:
                 self.busy = False
 
             else:
-                if self.scheduler._pre_assigned:
-                    # 预分配模式：本车私有队列暂无任务，驶回停车位等待
-                    target_park = PARKING_NODES[self.vid % len(PARKING_NODES)]
-                    if self.current_node != target_park:
-                        idle_t0 = env.now
-                        yield env.process(self._drive_to(target_park))
-                        self.metrics.vehicle_idle_time[self.vid] += env.now - idle_t0
-                    else:
-                        # 已在停车位，等待其他车完成触发 done_event
-                        idle_t0 = env.now
-                        yield env.timeout(1.0)
-                        self.metrics.vehicle_idle_time[self.vid] += env.now - idle_t0
-                else:
-                    # 在线模式：空载循环行驶
-                    next_nd = self._next_node()
-                    if next_nd is None:
-                        yield env.timeout(1.0)
-                        continue
-                    idle_t0 = env.now
-                    yield env.process(self._drive_to(next_nd))
-                    self.metrics.vehicle_idle_time[self.vid] += env.now - idle_t0
+                # 无任务：沿轨道正常前进一步（GA模式和在线模式统一）
+                next_nd = self._next_node()
+                if next_nd is None:
+                    yield env.timeout(1.0)
+                    continue
+                idle_t0 = env.now
+                yield env.process(self._drive_to(next_nd))
+                self.metrics.vehicle_idle_time[self.vid] += env.now - idle_t0
 
     def _next_node(self):
         """返回序列中当前节点之后的下一个节点"""
@@ -282,7 +281,6 @@ class Scheduler:
             self.node_res[pk] = simpy.Resource(env, capacity=len(PARKING_NODES))
 
         self._vehicles: dict[int, 'Vehicle'] = {}
-        # GA 预分配模式：每辆车的私有有序任务队列
         self._pre_assigned: dict[int, deque] = {}
 
     def load_pre_schedule(self, schedule: dict):

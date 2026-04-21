@@ -28,7 +28,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QPushButton, QLabel, QTextEdit, QMessageBox, QGroupBox,
-    QDialog, QFormLayout, QDialogButtonBox, QSpinBox,
+    QDialog, QFormLayout, QDialogButtonBox, QSpinBox, QComboBox,
 )
 from PyQt5.QtCore import Qt, QThread, pyqtSignal, QTimer
 from PyQt5.QtGui import QFont, QTextCursor
@@ -36,7 +36,7 @@ from PyQt5.QtGui import QFont, QTextCursor
 
 # ── 配置管理 ─────────────────────────────────────────────────
 class AppConfig:
-    DEFAULTS = {'num_vehicles': 8, 'num_tasks': 100}
+    DEFAULTS = {'num_vehicles': 8, 'num_tasks': 100, 'sim_mode': 'ga'}
 
     def __init__(self, config_path: str):
         self._path = config_path
@@ -50,7 +50,10 @@ class AppConfig:
                     saved = json.load(f)
                 for k, v in saved.items():
                     if k in self._data:
-                        self._data[k] = int(v)
+                        if k == 'sim_mode':
+                            self._data[k] = str(v)
+                        else:
+                            self._data[k] = int(v)
         except Exception:
             pass
 
@@ -74,6 +77,18 @@ class AppConfig:
     @num_tasks.setter
     def num_tasks(self, v: int):
         self._data['num_tasks'] = max(1, min(500, int(v)))
+
+    @property
+    def sim_mode(self) -> str:
+        return self._data.get('sim_mode', 'ga')
+
+    @sim_mode.setter
+    def sim_mode(self, v: str):
+        self._data['sim_mode'] = v if v in ('fast', 'ga') else 'ga'
+
+    @property
+    def use_ga(self) -> bool:
+        return self.sim_mode == 'ga'
 
 
 # ── 设置对话框 ───────────────────────────────────────────────
@@ -116,6 +131,16 @@ class SettingsDialog(QDialog):
         self.spin_tasks.setSuffix('  个')
         form.addRow(QLabel('任务总数：'), self.spin_tasks)
 
+        # 调度模式
+        self.combo_mode = QComboBox()
+        self.combo_mode.setMinimumHeight(32)
+        self.combo_mode.setFont(QFont('Microsoft YaHei', 11))
+        self.combo_mode.addItem('快速模式', 'fast')
+        self.combo_mode.addItem('GA 模式',  'ga')
+        cur_idx = 1 if config.sim_mode == 'ga' else 0
+        self.combo_mode.setCurrentIndex(cur_idx)
+        form.addRow(QLabel('调度模式：'), self.combo_mode)
+
         layout.addLayout(form)
 
         # 范围提示
@@ -135,8 +160,46 @@ class SettingsDialog(QDialog):
     def _save(self):
         self.config.num_vehicles = self.spin_vehicles.value()
         self.config.num_tasks    = self.spin_tasks.value()
+        self.config.sim_mode     = self.combo_mode.currentData()
         self.config.save()
         self.accept()
+
+
+# ── 说明对话框 ───────────────────────────────────────────────
+class AboutDialog(QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle('程序说明')
+        self.setMinimumWidth(380)
+        self.setFont(QFont('Microsoft YaHei', 10))
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(16)
+        layout.setContentsMargins(28, 24, 28, 20)
+
+        title = QLabel('程序说明')
+        title.setAlignment(Qt.AlignCenter)
+        title.setFont(QFont('Microsoft YaHei', 13, QFont.Bold))
+        layout.addWidget(title)
+
+        text = QLabel(
+            '本程序用于仿真建模展示\n'
+            '作者：李志远\n\n'
+            '快速模式：使用简单的就近规则，\n'
+            '仿真按照规则动态进行\n\n'
+            'GA 模式：使用组合遗传算法进行预运算，\n'
+            '仿真仅用于展示效果'
+        )
+        text.setAlignment(Qt.AlignLeft)
+        text.setFont(QFont('Microsoft YaHei', 11))
+        text.setWordWrap(True)
+        text.setStyleSheet('line-height: 160%; color: #333;')
+        layout.addWidget(text)
+
+        btn = QDialogButtonBox(QDialogButtonBox.Ok)
+        btn.button(QDialogButtonBox.Ok).setText('关闭')
+        btn.accepted.connect(self.accept)
+        layout.addWidget(btn)
 
 
 # ── 后台任务线程 ─────────────────────────────────────────────
@@ -246,20 +309,30 @@ class RGVMainWindow(QMainWindow):
         root.setSpacing(12)
         root.setContentsMargins(20, 16, 20, 16)
 
-        # 标题行（标题 + 设置按钮）
+        # 标题行（标题 + ? 说明按钮 + ⚙ 设置按钮）
         title_row = QHBoxLayout()
         title = QLabel('RGV 环形轨道穿梭车仿真系统')
         title.setAlignment(Qt.AlignCenter)
         title.setFont(QFont('Microsoft YaHei', 15, QFont.Bold))
         title_row.addWidget(title, 1)
 
-        self.btn_settings = QPushButton('⚙ 设置')
-        self.btn_settings.setFixedSize(72, 32)
-        self.btn_settings.setFont(QFont('Microsoft YaHei', 10))
-        self.btn_settings.setStyleSheet(
+        btn_style = (
             'QPushButton{background:#f0f0f0;border:1px solid #bbb;border-radius:4px;}'
             'QPushButton:hover{background:#e0e8f8;}'
         )
+
+        self.btn_about = QPushButton('?')
+        self.btn_about.setFixedSize(32, 32)
+        self.btn_about.setFont(QFont('Microsoft YaHei', 12, QFont.Bold))
+        self.btn_about.setStyleSheet(btn_style)
+        self.btn_about.setToolTip('程序说明')
+        self.btn_about.clicked.connect(self._open_about)
+        title_row.addWidget(self.btn_about)
+
+        self.btn_settings = QPushButton('⚙ 设置')
+        self.btn_settings.setFixedSize(72, 32)
+        self.btn_settings.setFont(QFont('Microsoft YaHei', 10))
+        self.btn_settings.setStyleSheet(btn_style)
         self.btn_settings.clicked.connect(self._open_settings)
         title_row.addWidget(self.btn_settings)
         root.addLayout(title_row)
@@ -326,8 +399,10 @@ class RGVMainWindow(QMainWindow):
         self._log_count = 0
 
     def _refresh_config_label(self):
+        mode_label = 'GA 模式' if self.config.use_ga else '快速模式'
         self.lbl_config.setText(
-            f'当前配置：小车数量 {self.config.num_vehicles} 辆　任务总数 {self.config.num_tasks} 个'
+            f'当前配置：小车数量 {self.config.num_vehicles} 辆　'
+            f'任务总数 {self.config.num_tasks} 个　调度模式：{mode_label}'
         )
 
     # ── 设置 ────────────────────────────────────────────────
@@ -335,9 +410,11 @@ class RGVMainWindow(QMainWindow):
         dlg = SettingsDialog(self.config, self)
         if dlg.exec_() == QDialog.Accepted:
             self._refresh_config_label()
-            # 动画未运行时立即生效；运行中需重启后生效
             if self._anim_thread and self._anim_thread.is_alive():
                 self.lbl_anim_status.setText('状态：运行中（重启后生效）')
+
+    def _open_about(self):
+        AboutDialog(self).exec_()
 
     # ── 动画控制 ────────────────────────────────────────────
     def _toggle_animation(self):
@@ -361,13 +438,16 @@ class RGVMainWindow(QMainWindow):
             sim_duration=3600.0,
             seed=42,
             speed_factor=20.0,
-            use_ga=True,
+            use_ga=self.config.use_ga,
         )
 
         def _run():
-            self.animator.run()
+            returned = self.animator.run()
             from PyQt5.QtCore import QTimer as _QT
-            _QT.singleShot(0, self._on_anim_done)
+            if returned:
+                _QT.singleShot(0, self._on_anim_returned)
+            else:
+                _QT.singleShot(0, self._on_anim_done)
 
         self._anim_thread = threading.Thread(target=_run, daemon=True)
         self._anim_thread.start()
@@ -385,6 +465,15 @@ class RGVMainWindow(QMainWindow):
         self.lbl_anim_status.setText('状态：已完成')
         self.lbl_anim_status.setStyleSheet('color: #555;')
         self._poll_timer.stop()
+
+    def _on_anim_returned(self):
+        """用户在弹窗选择"是（返回）"后回到主界面"""
+        self.btn_anim.setText('开始动画')
+        self.lbl_anim_status.setText('状态：已返回主界面')
+        self.lbl_anim_status.setStyleSheet('color: #555;')
+        self._poll_timer.stop()
+        self.log_text.clear()
+        self._log_count = 0
 
     # ── 调度方案 ────────────────────────────────────────────
     def _run_schedule(self):

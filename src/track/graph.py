@@ -2,12 +2,12 @@
 轨道有向图模型
 
 将环形轨道抽象为有向图：
-  - 节点：每个站台 + 若干关键路径点（弯道切点）
-  - 有向边：单向行驶段，属性 distance(m) 和 speed_limit(m/s)
+    - 节点：每个站台 + 若干关键路径点（弯道切点）
+    - 有向边：单向行驶段，属性 distance(m) 和 speed_limit(m/s)
 
 行驶方向：底部弯道 → 上行直段（经过作业区站台）→ 左上弯道
-          → 右行直段（经过立体库区站台）→ 右端大弯 → 返回下行直段
-          → 底部弯道（循环）
+        → 右行直段（经过立体库区站台）→ 右端大弯 → 返回下行直段
+        → 底部弯道（循环）
 """
 
 import math
@@ -49,7 +49,7 @@ def _dist_mm_to_m(d_mm: float) -> float:
 
 
 def _travel_time(distance_m: float, speed_m_s: float,
-                 accel: float = 0.5) -> float:
+                accel: float = 0.5) -> float:
     """匀加减速行驶时间（三角形/梯形速度曲线）"""
     if distance_m <= 0:
         return 0.0
@@ -71,11 +71,11 @@ class TrackGraph:
     G : nx.DiGraph
         节点：站台编号(int) 或 特殊节点ID(str)
         边属性：
-          distance           : float  行驶距离（m）
-          speed              : float  限速（m/s）
-          is_curve           : bool   是否弯道段
-          travel_time_empty  : float  空载行驶时间（s）
-          travel_time_loaded : float  有载行驶时间（s）
+            distance           : float  行驶距离（m）
+            speed              : float  限速（m/s）
+            is_curve           : bool   是否弯道段
+            travel_time_empty  : float  空载行驶时间（s）
+            travel_time_loaded : float  有载行驶时间（s）
     station_sequence : list[int]
         沿行驶方向排列的站台顺序（用于可视化位置计算）
     """
@@ -143,7 +143,7 @@ class TrackGraph:
 
         # 左上四分之一弯：TC_S(P10) → TC_E(P1)
         self._add_edge(NODE_TOP_CURVE_START, NODE_TOP_CURVE_END,
-                       ARC_QUARTER, SPEED_CURVE, is_curve=True)
+                        ARC_QUARTER, SPEED_CURVE, is_curve=True)
         seq.append(NODE_TOP_CURVE_END)
 
         # 顶部水平段：TC_E(P1) → 站台1-12 → RC_S(P2)
@@ -152,7 +152,7 @@ class TrackGraph:
 
         # 右端半圆弯：RC_S(P2) → RC_E(P3)
         self._add_edge(NODE_RIGHT_CURVE_START, NODE_RIGHT_CURVE_END,
-                       ARC_HALF, SPEED_CURVE, is_curve=True)
+                        ARC_HALF, SPEED_CURVE, is_curve=True)
         seq.append(NODE_RIGHT_CURVE_END)
 
         # 返回水平段：RC_E(P3) → PK_0..PK_7 → LB_M(P4)（总距46000mm，等分9段）
@@ -166,7 +166,7 @@ class TrackGraph:
 
         # 左转四分之一弯：LB_M(P4) → OT(P9)
         self._add_edge(NODE_LEFT_BEND_MID, NODE_OUTER_TOP,
-                       ARC_QUARTER, SPEED_CURVE, is_curve=True)
+                        ARC_QUARTER, SPEED_CURVE, is_curve=True)
         seq.append(NODE_OUTER_TOP)
 
         # 外侧垂直下行：OT(P9) → 站台13-18 → BC_S(P5)
@@ -175,17 +175,17 @@ class TrackGraph:
 
         # 底部右四分之一弧：BC_S(P5) → BML(P6)
         self._add_edge(NODE_BOTTOM_CURVE_START, NODE_BOTTOM_MID_LEFT,
-                       ARC_QUARTER, SPEED_CURVE, is_curve=True)
+                        ARC_QUARTER, SPEED_CURVE, is_curve=True)
         seq.append(NODE_BOTTOM_MID_LEFT)
 
         # 底部水平直线：BML(P6) → BMR(P7)（1009mm）
         self._add_edge(NODE_BOTTOM_MID_LEFT, NODE_BOTTOM_MID_RIGHT,
-                       _dist_mm_to_m(1009), SPEED_CURVE)
+                        _dist_mm_to_m(1009), SPEED_CURVE)
         seq.append(NODE_BOTTOM_MID_RIGHT)
 
         # 底部左四分之一弧：BMR(P7) → BC_E(P8)
         self._add_edge(NODE_BOTTOM_MID_RIGHT, NODE_BOTTOM_CURVE_END,
-                       ARC_QUARTER, SPEED_CURVE, is_curve=True)
+                        ARC_QUARTER, SPEED_CURVE, is_curve=True)
         seq.append(NODE_BOTTOM_CURVE_END)   # 闭环
 
         self.station_sequence = seq
@@ -213,7 +213,7 @@ class TrackGraph:
         """顶部水平段：站台1-12（作业区1），按 X 升序"""
         h_stations = sorted(
             [(sid, info) for sid, info in STATION_INFO.items()
-             if info['area'] == 'A1'],
+            if info['area'] == 'A1'],
             key=lambda x: x[1]['x']
         )
 
@@ -246,7 +246,7 @@ class TrackGraph:
         """内侧垂直上行：站台19-33（立体库区），按编号升序（Y从小到大）"""
         wh_stations = sorted(
             [(sid, info) for sid, info in STATION_INFO.items()
-             if info['area'] == 'WH'],
+            if info['area'] == 'WH'],
             key=lambda x: x[0]
         )
 
@@ -272,7 +272,7 @@ class TrackGraph:
         """外侧垂直下行：站台13-18（作业区2/3），按编号升序（Y从大到小）"""
         v_stations = sorted(
             [(sid, info) for sid, info in STATION_INFO.items()
-             if info['area'] in ('A2', 'A3')],
+            if info['area'] in ('A2', 'A3')],
             key=lambda x: x[0]
         )
 

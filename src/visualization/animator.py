@@ -115,8 +115,11 @@ class TrackAnimator:
         """外部调用：请求停止动画"""
         self._stop_flag = True
 
-    def run(self):
-        """启动仿真线程，然后进入 Pygame 主循环"""
+    def run(self) -> bool:
+        """
+        启动仿真线程，进入 Pygame 主循环。
+        返回 True 表示用户选择返回主界面，False 表示直接关闭。
+        """
         self._start_sim_thread()
 
         pygame.init()
@@ -131,29 +134,98 @@ class TrackAnimator:
         track_surf = self._render_track(font_s)
 
         log_idx    = 0
-        real_start = pygame.time.get_ticks()
+        sim_time   = 0.0
+        prev_ticks = pygame.time.get_ticks()
+
+        # ── 倍速输入框状态 ──
+        speed_input_active = False   # 文本框是否获得焦点
+        speed_input_text   = ''      # 当前输入内容
+        # 文本框区域（在 _draw_controls 中绘制，此处定义位置）
+        speed_box_rect = pygame.Rect(10, WINDOW_H - 52, 80, 22)
+
+        # ── 任务完成弹窗状态 ──
+        finish_popup    = False   # 是否显示弹窗
+        finish_timer_ms  = 0       # 弹窗出现时的 ticks
+        FINISH_AUTO_MS   = 30_000  # 30 秒自动关闭
+        return_to_main   = False
+        finish_dismissed = False   # 用户点"否"后不再重复弹窗
 
         running = True
         while running:
             for event in pygame.event.get():
                 if event.type == pygame.QUIT:
                     running = False
+
+                elif event.type == pygame.MOUSEBUTTONDOWN:
+                    if finish_popup:
+                        # 弹窗按钮点击
+                        yes_rect = pygame.Rect(WINDOW_W//2 - 110, WINDOW_H//2 + 20, 90, 34)
+                        no_rect  = pygame.Rect(WINDOW_W//2 + 20,  WINDOW_H//2 + 20, 90, 34)
+                        if yes_rect.collidepoint(event.pos):
+                            return_to_main = True
+                            running = False
+                        elif no_rect.collidepoint(event.pos):
+                            finish_popup      = False
+                            finish_dismissed  = True   # 不再重复弹窗
+                    else:
+                        # 倍速文本框获焦/失焦
+                        if speed_box_rect.collidepoint(event.pos):
+                            if not speed_input_active:
+                                speed_input_active = True
+                                speed_input_text   = str(int(self.speed_factor))
+                        else:
+                            if speed_input_active:
+                                # 失去焦点：放弃输入，恢复显示当前倍速
+                                speed_input_active = False
+                                speed_input_text   = ''
+
                 elif event.type == pygame.KEYDOWN:
-                    if event.key == pygame.K_ESCAPE:
-                        running = False
-                    elif event.key == pygame.K_UP:
-                        self.speed_factor = min(self.speed_factor * 2, 200)
-                    elif event.key == pygame.K_DOWN:
-                        self.speed_factor = max(self.speed_factor / 2, 1)
+                    if speed_input_active:
+                        if event.key == pygame.K_RETURN or event.key == pygame.K_KP_ENTER:
+                            # 确认输入
+                            try:
+                                v = float(speed_input_text)
+                                self.speed_factor = max(0.0, min(200.0, v))
+                            except ValueError:
+                                pass
+                            speed_input_active = False
+                            speed_input_text   = ''
+                        elif event.key == pygame.K_ESCAPE:
+                            speed_input_active = False
+                            speed_input_text   = ''
+                        elif event.key == pygame.K_BACKSPACE:
+                            speed_input_text = speed_input_text[:-1]
+                        else:
+                            ch = event.unicode
+                            if ch in '0123456789.':
+                                speed_input_text += ch
+                    else:
+                        if event.key == pygame.K_ESCAPE:
+                            running = False
+                        elif event.key == pygame.K_UP:
+                            self.speed_factor = min(self.speed_factor * 2, 200)
+                        elif event.key == pygame.K_DOWN:
+                            self.speed_factor = max(self.speed_factor / 2, 0)
+                        elif event.key == pygame.K_SPACE:
+                            # 空格暂停/恢复
+                            if self.speed_factor > 0:
+                                self._paused_speed = self.speed_factor
+                                self.speed_factor  = 0
+                            else:
+                                self.speed_factor = getattr(self, '_paused_speed', 20.0)
+
                 elif event.type == pygame.MOUSEWHEEL:
                     mx, _ = pygame.mouse.get_pos()
-                    if mx >= WINDOW_W - 260:   # 鼠标在右侧面板内
+                    if mx >= WINDOW_W - 260:
                         self._log_scroll = max(0, self._log_scroll - event.y)
 
             if self._stop_flag:
                 running = False
-            real_ms  = pygame.time.get_ticks() - real_start
-            sim_time = real_ms / 1000.0 * self.speed_factor
+
+            now = pygame.time.get_ticks()
+            delta_ms = now - prev_ticks
+            prev_ticks = now
+            sim_time += delta_ms / 1000.0 * self.speed_factor
 
             # 消费 state_log 到当前仿真时刻
             with self._lock:
@@ -163,11 +235,9 @@ class TrackAnimator:
                 t, vid, node, state = snapshot[log_idx]
                 if t > sim_time:
                     break
-                # 更新车辆位置
                 pos = self._node_to_screen(node)
                 if pos:
                     self._vehicle_screen[vid] = pos
-                # 更新满载状态
                 self._vehicle_loaded[vid] = (state == 'driving_loaded')
                 log_idx += 1
 
@@ -176,17 +246,69 @@ class TrackAnimator:
             screen.blit(track_surf, (0, 0))
             self._draw_vehicles(screen, font_s)
             self._draw_kpi_panel(screen, font_m, font_l, sim_time)
-            self._draw_controls(screen, font_s)
+            self._draw_controls(screen, font_s, font_m,
+                                speed_box_rect, speed_input_active, speed_input_text)
+
+            # 任务完成检测：回放追上仿真结束点时弹窗
+            if (self._sim_done and log_idx >= len(self.state_log)
+                    and not finish_popup and not return_to_main and not finish_dismissed):
+                finish_popup    = True
+                finish_timer_ms = pygame.time.get_ticks()
+
+            # 绘制弹窗
+            if finish_popup:
+                elapsed = pygame.time.get_ticks() - finish_timer_ms
+                remaining = max(0, (FINISH_AUTO_MS - elapsed) // 1000)
+                self._draw_finish_popup(screen, font_m, font_l, remaining)
+                if elapsed >= FINISH_AUTO_MS:
+                    running = False   # 30 秒自动关闭
 
             pygame.display.flip()
             clock.tick(FPS)
 
-            if self._sim_done and log_idx >= len(self.state_log):
-                # 所有任务完成，继续展示最终状态 5 秒后退出
-                pygame.time.delay(5000)
-                running = False
-
         pygame.quit()
+        return return_to_main
+
+    def _draw_finish_popup(self, screen, font_m, font_l, remaining_s: int):
+        """绘制任务完成弹窗"""
+        ow, oh = 340, 140
+        ox = (WINDOW_W - ow) // 2
+        oy = (WINDOW_H - oh) // 2
+
+        # 半透明遮罩
+        overlay = pygame.Surface((WINDOW_W, WINDOW_H), pygame.SRCALPHA)
+        overlay.fill((0, 0, 0, 120))
+        screen.blit(overlay, (0, 0))
+
+        # 弹窗背景
+        pygame.draw.rect(screen, (255, 255, 255), (ox, oy, ow, oh), border_radius=8)
+        pygame.draw.rect(screen, (180, 180, 180), (ox, oy, ow, oh), 2, border_radius=8)
+
+        # 标题
+        title = font_l.render('任务已全部完成！', True, (30, 130, 30))
+        screen.blit(title, (ox + (ow - title.get_width()) // 2, oy + 16))
+
+        # 倒计时提示
+        hint = font_m.render(f'{remaining_s} 秒后自动关闭', True, (120, 120, 120))
+        screen.blit(hint, (ox + (ow - hint.get_width()) // 2, oy + 50))
+
+        # 按钮：是（返回主界面）/ 否（保留）
+        yes_rect = pygame.Rect(ox + ow//2 - 110, oy + oh - 46, 90, 34)
+        no_rect  = pygame.Rect(ox + ow//2 + 20,  oy + oh - 46, 90, 34)
+
+        mx, my = pygame.mouse.get_pos()
+        yes_col = (60, 140, 60)  if yes_rect.collidepoint(mx, my) else (80, 160, 80)
+        no_col  = (160, 80, 80)  if no_rect.collidepoint(mx, my)  else (180, 100, 100)
+
+        pygame.draw.rect(screen, yes_col, yes_rect, border_radius=5)
+        pygame.draw.rect(screen, no_col,  no_rect,  border_radius=5)
+
+        yes_lbl = font_m.render('是（返回）', True, (255, 255, 255))
+        no_lbl  = font_m.render('否（保留）', True, (255, 255, 255))
+        screen.blit(yes_lbl, (yes_rect.x + (yes_rect.w - yes_lbl.get_width()) // 2,
+                               yes_rect.y + (yes_rect.h - yes_lbl.get_height()) // 2))
+        screen.blit(no_lbl,  (no_rect.x  + (no_rect.w  - no_lbl.get_width())  // 2,
+                               no_rect.y  + (no_rect.h  - no_lbl.get_height()) // 2))
 
     # ── 仿真线程 ──────────────────────────────────────────────
     def _start_sim_thread(self):
@@ -392,7 +514,6 @@ class TrackAnimator:
             (f'小车数量: {self.num_vehicles}', font_m, (80, 80, 80)),
             (f'完成任务: {completed} / {self.num_tasks}', font_m, (20, 120, 20)),
             (f'吞吐量: {throughput:.1f} 件/h', font_m, (20, 80, 160)),
-            (f'倍速: {self.speed_factor:.0f}x  (↑↓调节)', font_m, (120, 80, 20)),
         ]
 
         y = 20
@@ -456,9 +577,45 @@ class TrackAnimator:
             pygame.draw.rect(screen, (210, 210, 210), (sb_x, log_area_top, 5, sb_h))
             pygame.draw.rect(screen, (140, 140, 200), (sb_x, thumb_y, 5, thumb_h))
 
-    def _draw_controls(self, screen, font):
-        hint = font.render('ESC 退出 | ↑↓ 调节速度', True, (120, 120, 120))
-        screen.blit(hint, (10, WINDOW_H - 25))
+    def _draw_controls(self, screen, font_s, font_m,
+                        speed_box_rect, active: bool, input_text: str):
+        """底部控制栏：倍速输入框 + 快捷键提示"""
+        # 倍速标签
+        lbl = font_m.render('倍速:', True, (80, 80, 80))
+        screen.blit(lbl, (10, WINDOW_H - 52))
+
+        box_x = 10 + lbl.get_width() + 4
+        speed_box_rect.x = box_x
+        speed_box_rect.y = WINDOW_H - 52
+
+        # 文本框背景
+        box_color  = (255, 255, 220) if active else (240, 240, 240)
+        border_col = (80, 120, 200)  if active else (180, 180, 180)
+        pygame.draw.rect(screen, box_color,  speed_box_rect, border_radius=3)
+        pygame.draw.rect(screen, border_col, speed_box_rect, 1, border_radius=3)
+
+        display_str = input_text if active else f'{self.speed_factor:.0f}x'
+        txt_surf = font_m.render(display_str, True, (40, 40, 40))
+        screen.blit(txt_surf, (speed_box_rect.x + 4,
+                               speed_box_rect.y + (speed_box_rect.h - txt_surf.get_height()) // 2))
+
+        # 光标
+        if active and (pygame.time.get_ticks() // 500) % 2 == 0:
+            cx = speed_box_rect.x + 4 + txt_surf.get_width() + 1
+            cy = speed_box_rect.y + 3
+            pygame.draw.line(screen, (40, 40, 40), (cx, cy), (cx, cy + speed_box_rect.h - 6), 1)
+
+        # 暂停状态提示
+        paused = (self.speed_factor == 0)
+        if paused:
+            pause_lbl = font_m.render('⏸ 已暂停', True, (200, 80, 20))
+            screen.blit(pause_lbl, (speed_box_rect.right + 12, WINDOW_H - 52))
+
+        # 快捷键提示行
+        hint = font_s.render(
+            'ESC 退出 | ↑↓ 调节倍速 | 空格 暂停/恢复 | 点击倍速框输入后按 Enter 确认',
+            True, (140, 140, 140))
+        screen.blit(hint, (10, WINDOW_H - 18))
 
     def _node_to_screen(self, node) -> tuple | None:
         """将轨道节点映射到屏幕坐标"""
