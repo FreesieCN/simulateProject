@@ -48,14 +48,26 @@ class SimMetrics:
         return self.completed_tasks / (t / 3600.0)
 
     def avg_wait(self) -> float:
-        if self.completed_tasks == 0:
+        """平均每辆车每个任务的等待时间（先按车取均值，再对各车均值取平均）"""
+        if not self.finished_tasks:
             return 0.0
-        return self.total_wait_time / self.completed_tasks
+        vehicle_waits: dict = {}
+        for task in self.finished_tasks:
+            vehicle_waits.setdefault(task.vehicle_id, []).append(
+                max(0.0, task.wait_time))
+        vehicle_avgs = [sum(v) / len(v) for v in vehicle_waits.values()]
+        return sum(vehicle_avgs) / len(vehicle_avgs)
 
     def avg_cycle(self) -> float:
-        if self.completed_tasks == 0:
+        """平均每辆车每个任务的完成时间（先按车取均值，再对各车均值取平均）"""
+        if not self.finished_tasks:
             return 0.0
-        return self.total_cycle_time / self.completed_tasks
+        vehicle_cycles: dict = {}
+        for task in self.finished_tasks:
+            vehicle_cycles.setdefault(task.vehicle_id, []).append(
+                max(0.0, task.cycle_time))
+        vehicle_avgs = [sum(v) / len(v) for v in vehicle_cycles.values()]
+        return sum(vehicle_avgs) / len(vehicle_avgs)
 
 
 # ── 小车进程 ────────────────────────────────────────────────
@@ -260,11 +272,12 @@ class Vehicle:
 
 # ── 调度器 ──────────────────────────────────────────────────
 class Scheduler:
-    """调度器：支持在线最近任务模式和 GA 预分配模式"""
+    """调度器：支持 fcfs / fast / ga 三种模式"""
 
-    def __init__(self, env: simpy.Environment, track: TrackGraph):
+    def __init__(self, env: simpy.Environment, track: TrackGraph, mode: str = 'fast'):
         self.env   = env
         self.track = track
+        self.mode  = mode
         self.tasks: deque[Task] = deque()
         self.done_event = env.event()   # 所有任务完成时触发
 
@@ -294,14 +307,17 @@ class Scheduler:
         """
         非阻塞任务分配。
         预分配模式：从本车私有队列头部取任务。
+        FCFS：取队列最早到达的任务。
         在线模式：选全局队列中行驶时间最短的任务。
         """
         if self._pre_assigned:
             q = self._pre_assigned.get(vid, deque())
             return q.popleft() if q else None
-        # 在线最近任务策略
         if not self.tasks:
             return None
+        if self.mode == 'fcfs':
+            return self.tasks.popleft()
+        # fast：在线最近任务策略
         vehicle = self._vehicles[vid]
         best_task, best_time = None, float('inf')
         for task in self.tasks:
@@ -325,7 +341,7 @@ def run_simulation(
     seed: int = 42,
     state_log: list | None = None,
     progress_callback=None,
-    use_ga: bool = False,
+    mode: str = 'fast',
 ) -> SimMetrics:
     """
     运行一次仿真，直到所有任务完成为止（不受 sim_duration 硬截断）。
@@ -338,7 +354,7 @@ def run_simulation(
     seed          : int    随机种子
     state_log     : list   可选，收集 (time, vid, node, state) 记录
     progress_callback : callable(env, metrics, state_log) 每10s调用一次
-    use_ga        : bool   True=HybridGA预调度；False=在线最近任务策略
+    mode          : str   'fcfs' | 'fast' | 'ga'
 
     Returns
     -------
@@ -350,17 +366,21 @@ def run_simulation(
     if state_log is None:
         state_log = []
 
-    # 任务在 sim_duration 内均匀注入
+    import random as _random
+    _random.seed(seed)
     gen = TaskGenerator(total_tasks=num_tasks, seed=seed)
     tasks = gen.generate()
-    interval = sim_duration / len(tasks)
-    for i, task in enumerate(tasks):
-        task.created_at = i * interval
+    mean_interval = sim_duration / num_tasks
+    t_arrive = 0.0
+    for task in tasks:
+        interval = max(0.0, _random.gauss(mean_interval, mean_interval * 0.3))
+        t_arrive += interval
+        task.created_at = t_arrive
 
-    scheduler = Scheduler(env, track)
+    scheduler = Scheduler(env, track, mode=mode)
 
     # GA 预调度（仿真前离线计算，替换在线最近任务策略）
-    if use_ga:
+    if mode == 'ga':
         from simulation.ga_scheduler import compute_schedule
         pre_schedule = compute_schedule(tasks, num_vehicles, track, seed=seed)
         scheduler.load_pre_schedule(pre_schedule)

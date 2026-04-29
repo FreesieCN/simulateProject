@@ -35,7 +35,7 @@ def run_sweep(
     sim_duration: float = 3600.0,
     seeds: list[int] | None = None,
     output_dir: str = '.',
-    use_ga: bool = False,
+    mode: str = 'fast',
 ) -> pd.DataFrame:
     """
     扫描不同车辆数，返回汇总 DataFrame。
@@ -52,8 +52,8 @@ def run_sweep(
         随机种子列表，对每个配置取均值
     output_dir    : str
         结果文件保存目录
-    use_ga        : bool
-        是否使用 GA 预调度模式
+    mode          : str
+        调度模式：'fcfs' | 'fast' | 'ga'
 
     Returns
     -------
@@ -70,7 +70,8 @@ def run_sweep(
     total = len(vehicle_range) * len(seeds)
     done  = 0
 
-    mode_label = 'GA预调度' if use_ga else '在线调度'
+    mode_labels = {'fcfs': '原调度(FCFS)', 'fast': '在线调度', 'ga': 'GA预调度'}
+    mode_label  = mode_labels.get(mode, mode)
     print(f"开始扫描[{mode_label}]：{len(vehicle_range)} 种车辆配置 × {len(seeds)} 个种子 = {total} 次仿真")
 
     for n in vehicle_range:
@@ -82,17 +83,16 @@ def run_sweep(
                 num_tasks=num_tasks,
                 sim_duration=sim_duration,
                 seed=seed,
-                use_ga=use_ga,
+                mode=mode,
             )
             tp_list.append(m.throughput_per_hour())
             wait_list.append(m.avg_wait())
             cycle_list.append(m.avg_cycle())
             comp_list.append(m.completed_tasks)
 
-            # 车辆平均利用率（基于实际仿真结束时间）
             total_busy = sum(m.vehicle_busy_time.values())
             actual_t = m.sim_end_time if m.sim_end_time > 0 else sim_duration
-            util = total_busy / (n * actual_t) * 100  # %
+            util = total_busy / (n * actual_t) * 100
             util_list.append(util)
 
             done += 1
@@ -112,9 +112,9 @@ def run_sweep(
 
     df = pd.DataFrame(records)
 
-    # 保存 Excel
     os.makedirs(output_dir, exist_ok=True)
-    suffix = '_ga' if use_ga else '_online'
+    suffix_map = {'fcfs': '_fcfs', 'fast': '_online', 'ga': '_ga'}
+    suffix = suffix_map.get(mode, f'_{mode}')
     excel_path = os.path.join(output_dir, f'sweep_results{suffix}.xlsx')
     df.to_excel(excel_path, index=False)
     print(f"\n结果已保存：{excel_path}")
@@ -130,7 +130,7 @@ def run_comparison_sweep(
     output_dir: str = '.',
 ) -> tuple:
     """
-    同时运行在线模式和 GA 模式扫描，生成对比图表。
+    同时运行在线调度 / GA 两模式扫描，生成对比图表。
 
     Returns
     -------
@@ -142,13 +142,10 @@ def run_comparison_sweep(
     if seeds is None:
         seeds = [42, 123, 137, 161, 213]
 
-    df_online = run_sweep(vehicle_range, num_tasks, sim_duration, seeds, output_dir, use_ga=False)
-    df_ga     = run_sweep(vehicle_range, num_tasks, sim_duration, seeds, output_dir, use_ga=True)
+    df_online = run_sweep(vehicle_range, num_tasks, sim_duration, seeds, output_dir, mode='fast')
+    df_ga     = run_sweep(vehicle_range, num_tasks, sim_duration, seeds, output_dir, mode='ga')
 
-    # 导出任务清单（代表性）
     _export_task_list(num_tasks, seeds[0], output_dir)
-
-    # 绘制对比图
     _plot_comparison(df_online, df_ga, output_dir)
 
     return df_online, df_ga
@@ -217,9 +214,9 @@ def _plot_results(df, output_dir: str):
 
     ax = axes[1, 0]
     ax.plot(x, df['avg_cycle_s'], marker='^', color='seagreen', linewidth=2)
-    ax.set_title('平均任务周期时间')
+    ax.set_title('平均任务完成时间')
     ax.set_xlabel('车辆数')
-    ax.set_ylabel('周期时间 (s)')
+    ax.set_ylabel('完成时间 (s)')
     ax.grid(True, alpha=0.4)
     ax.set_xticks(x)
 
@@ -243,72 +240,59 @@ def _plot_results(df, output_dir: str):
 
 
 def _plot_comparison(df_online: 'pd.DataFrame', df_ga: 'pd.DataFrame', output_dir: str):
-    """绘制在线调度 vs GA预调度四指标双线对比图"""
+    """绘制在线调度 / GA预调度 两模式四指标对比图"""
     fig, axes = plt.subplots(2, 2, figsize=(13, 9))
-    fig.suptitle('RGV 系统仿真 — 在线调度 vs GA预调度 性能对比', fontsize=14, fontweight='bold')
+    fig.suptitle('RGV 系统仿真 — 在线调度 vs GA预调度 性能对比',
+                 fontsize=13, fontweight='bold')
 
     x = df_online['num_vehicles']
 
-    # 1. 吞吐量（含误差线）
+    # 1. 吞吐量
     ax = axes[0, 0]
     ax.errorbar(x, df_online['throughput_ph'], yerr=df_online['throughput_std'],
                 marker='o', color='steelblue', linewidth=2, capsize=4, label='在线调度')
-    ax.errorbar(x, df_ga['throughput_ph'], yerr=df_ga['throughput_std'],
+    ax.errorbar(x, df_ga['throughput_ph'],     yerr=df_ga['throughput_std'],
                 marker='s', color='orangered', linewidth=2, capsize=4,
                 linestyle='--', label='GA预调度')
     ax.set_title('系统吞吐量')
-    ax.set_xlabel('车辆数')
-    ax.set_ylabel('托盘数 / 小时')
-    ax.legend()
-    ax.grid(True, alpha=0.4)
-    ax.set_xticks(x)
+    ax.set_xlabel('车辆数'); ax.set_ylabel('托盘数 / 小时')
+    ax.legend(); ax.grid(True, alpha=0.4); ax.set_xticks(x)
 
     # 2. 平均任务等待时间
     ax = axes[0, 1]
     ax.plot(x, df_online['avg_wait_s'], marker='o', color='steelblue',
             linewidth=2, label='在线调度')
-    ax.plot(x, df_ga['avg_wait_s'], marker='s', color='orangered',
+    ax.plot(x, df_ga['avg_wait_s'],     marker='s', color='orangered',
             linewidth=2, linestyle='--', label='GA预调度')
     ax.set_title('平均任务等待时间')
-    ax.set_xlabel('车辆数')
-    ax.set_ylabel('等待时间 (s)')
-    ax.legend()
-    ax.grid(True, alpha=0.4)
-    ax.set_xticks(x)
+    ax.set_xlabel('车辆数'); ax.set_ylabel('等待时间 (s)')
+    ax.legend(); ax.grid(True, alpha=0.4); ax.set_xticks(x)
 
-    # 3. 平均任务周期时间
+    # 3. 平均任务完成时间
     ax = axes[1, 0]
     ax.plot(x, df_online['avg_cycle_s'], marker='o', color='steelblue',
             linewidth=2, label='在线调度')
-    ax.plot(x, df_ga['avg_cycle_s'], marker='s', color='orangered',
+    ax.plot(x, df_ga['avg_cycle_s'],     marker='s', color='orangered',
             linewidth=2, linestyle='--', label='GA预调度')
-    ax.set_title('平均任务周期时间')
-    ax.set_xlabel('车辆数')
-    ax.set_ylabel('周期时间 (s)')
-    ax.legend()
-    ax.grid(True, alpha=0.4)
-    ax.set_xticks(x)
+    ax.set_title('平均任务完成时间')
+    ax.set_xlabel('车辆数'); ax.set_ylabel('完成时间 (s)')
+    ax.legend(); ax.grid(True, alpha=0.4); ax.set_xticks(x)
 
-    # 4. 车辆平均利用率（分组柱状图）
+    # 4. 车辆平均利用率
     ax = axes[1, 1]
-    width = 0.35
+    width = 0.3
     x_idx = range(len(x))
     bars1 = ax.bar([i - width/2 for i in x_idx], df_online['avg_util_pct'],
                    width=width, color='steelblue', alpha=0.8, label='在线调度')
     bars2 = ax.bar([i + width/2 for i in x_idx], df_ga['avg_util_pct'],
                    width=width, color='orangered', alpha=0.8, label='GA预调度')
     ax.set_title('车辆平均利用率')
-    ax.set_xlabel('车辆数')
-    ax.set_ylabel('利用率 (%)')
-    ax.set_ylim(0, 110)
-    ax.set_xticks(list(x_idx))
-    ax.set_xticklabels([str(v) for v in x])
-    ax.legend()
-    ax.grid(True, alpha=0.4, axis='y')
-    for bar, val in zip(bars1, df_online['avg_util_pct']):
-        ax.text(bar.get_x() + bar.get_width()/2, bar.get_height() + 1,
-                f'{val:.0f}%', ha='center', va='bottom', fontsize=7)
-    for bar, val in zip(bars2, df_ga['avg_util_pct']):
+    ax.set_xlabel('车辆数'); ax.set_ylabel('利用率 (%)')
+    ax.set_ylim(0, 115)
+    ax.set_xticks(list(x_idx)); ax.set_xticklabels([str(v) for v in x])
+    ax.legend(); ax.grid(True, alpha=0.4, axis='y')
+    for bar, val in zip(list(bars1) + list(bars2),
+                        list(df_online['avg_util_pct']) + list(df_ga['avg_util_pct'])):
         ax.text(bar.get_x() + bar.get_width()/2, bar.get_height() + 1,
                 f'{val:.0f}%', ha='center', va='bottom', fontsize=7)
 

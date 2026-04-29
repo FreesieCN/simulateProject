@@ -84,7 +84,7 @@ class AppConfig:
 
     @sim_mode.setter
     def sim_mode(self, v: str):
-        self._data['sim_mode'] = v if v in ('fast', 'ga') else 'ga'
+        self._data['sim_mode'] = v if v in ('fcfs', 'fast', 'ga') else 'ga'
 
     @property
     def use_ga(self) -> bool:
@@ -135,10 +135,11 @@ class SettingsDialog(QDialog):
         self.combo_mode = QComboBox()
         self.combo_mode.setMinimumHeight(32)
         self.combo_mode.setFont(QFont('Microsoft YaHei', 11))
-        self.combo_mode.addItem('快速模式', 'fast')
-        self.combo_mode.addItem('GA 模式',  'ga')
-        cur_idx = 1 if config.sim_mode == 'ga' else 0
-        self.combo_mode.setCurrentIndex(cur_idx)
+        self.combo_mode.addItem('原调度模式', 'fcfs')
+        self.combo_mode.addItem('在线模式',   'fast')
+        self.combo_mode.addItem('GA 模式',    'ga')
+        mode_idx = {'fcfs': 0, 'fast': 1, 'ga': 2}
+        self.combo_mode.setCurrentIndex(mode_idx.get(config.sim_mode, 2))
         form.addRow(QLabel('调度模式：'), self.combo_mode)
 
         layout.addLayout(form)
@@ -185,8 +186,10 @@ class AboutDialog(QDialog):
         text = QLabel(
             '本程序用于仿真建模展示\n'
             '作者：李志远\n\n'
-            '快速模式：使用简单的就近规则，\n'
-            '仿真按照规则动态进行\n\n'
+            '原调度模式：按任务到达顺序（FCFS）分配，\n'
+            '作为基准对照模式\n\n'
+            '在线模式：使用就近规则动态调度，\n'
+            '仿真按规则实时进行\n\n'
             'GA 模式：使用组合遗传算法进行预运算，\n'
             '仿真仅用于展示效果'
         )
@@ -399,7 +402,8 @@ class RGVMainWindow(QMainWindow):
         self._log_count = 0
 
     def _refresh_config_label(self):
-        mode_label = 'GA 模式' if self.config.use_ga else '快速模式'
+        mode_labels = {'fcfs': '原调度模式', 'fast': '在线模式', 'ga': 'GA 模式'}
+        mode_label = mode_labels.get(self.config.sim_mode, self.config.sim_mode)
         self.lbl_config.setText(
             f'当前配置：小车数量 {self.config.num_vehicles} 辆　'
             f'任务总数 {self.config.num_tasks} 个　调度模式：{mode_label}'
@@ -438,7 +442,7 @@ class RGVMainWindow(QMainWindow):
             sim_duration=3600.0,
             seed=42,
             speed_factor=20.0,
-            use_ga=self.config.use_ga,
+            mode=self.config.sim_mode,
         )
 
         def _run():
